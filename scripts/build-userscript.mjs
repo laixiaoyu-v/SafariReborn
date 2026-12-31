@@ -5,7 +5,7 @@ import { fileURLToPath } from 'node:url';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const rootDir = path.resolve(__dirname, '..');
 
-const VERSION = '1.1.1';
+const VERSION = '1.2.0';
 const REPO_RAW_BASE = 'https://raw.githubusercontent.com/laixiaoyu-v/SafariReborn/main/userscript';
 
 const METADATA_BLOCK = `// ==UserScript==

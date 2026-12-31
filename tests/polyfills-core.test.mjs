@@ -289,6 +289,9 @@ test('CSS transformer: downgrades @container on iOS 15.7 while skipping @layer a
   // iOS 15.1 capability profile: all three need downgrading
   const ios15_1Css = transform(sampleCss, {
     supportsContainerQueries: false,
+    supportsMediaRange: false,
+    supportsOverflowClip: false,
+    supportsPopover: false,
     supportsCascadeLayers: false,
     supportsDvh: false
   });
@@ -296,3 +299,38 @@ test('CSS transformer: downgrades @container on iOS 15.7 while skipping @layer a
   assert.match(ios15_1Css, /calc\(var\(--slf-dvh, 1vh\) \* 100\)/);
   assert.match(ios15_1Css, /@media \(min-width: 420px\)\s*\{/);
 });
+
+test('GitHub Primer CSS regression on iOS 15.7: compiles @media range syntax, calc() media queries, @container ranges, overflow:clip, and :popover-open', () => {
+  const ctx = createIos15_7Context();
+  const transform = vm.runInContext('__SafariLegacyFixFactory__.transformCssForLegacyWebKit', ctx);
+
+  const realGitHubSnippet = `
+    @media (width<=calc(48rem - .02px)){.mobile-only{display:flex;overflow:clip}}
+    @media screen and (width>=768px) and (width<=1011.98px){.tablet-grid{display:grid}}
+    @media only screen and (resolution>=192dpi){.retina{background-size:50%}}
+    @container banner (width<=500px){.banner-compact{flex-direction:column}}
+    @container (width<20rem){.tiny-card{padding:4px}}
+    .prc-TooltipV2-Tooltip-tLeuB[popover]:popover-open{display:block}
+  `;
+
+  const out = transform(realGitHubSnippet, {
+    supportsContainerQueries: false,
+    supportsMediaRange: false,
+    supportsOverflowClip: false,
+    supportsPopover: false,
+    supportsCascadeLayers: true,
+    supportsDvh: true
+  });
+
+  // No raw `<` or `>` range operators left in any @media or @container!
+  assert.doesNotMatch(out, /@media[^{]*[<>]/);
+  assert.doesNotMatch(out, /@container\b/);
+  assert.match(out, /@media \(max-width: 767\.98px\)\{/);
+  assert.match(out, /overflow:hidden/);
+  assert.match(out, /@media screen and \(min-width: 768px\) and \(max-width: 1011\.98px\)\{/);
+  assert.match(out, /\(-webkit-min-device-pixel-ratio: 2\)/);
+  assert.match(out, /@media \(max-width: 500px\)\s*\{/);
+  assert.match(out, /@media \(max-width: 319\.98px\)\s*\{/);
+  assert.match(out, /\[popover\]\.\\:popover-open\{display:block\}/);
+});
+

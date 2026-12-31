@@ -623,33 +623,152 @@
   }
 
   /**
+   * Evaluate simple `calc(48rem - .02px)` expressions inside `@media` / `@container` conditions,
+   * because Safari 15.x rejects `calc()` inside media queries.
+   */
+  function evalSimpleMediaCalc(expr) {
+    return expr.replace(/calc\(\s*([0-9.]+)(rem|em|px)\s*([+-])\s*([0-9.]+)(rem|em|px)\s*\)/gi, function (_, v1, u1, op, v2, u2) {
+      var px1 = parseFloat(v1) * (u1.toLowerCase() === 'px' ? 1 : 16);
+      var px2 = parseFloat(v2) * (u2.toLowerCase() === 'px' ? 1 : 16);
+      if (isNaN(px1) || isNaN(px2)) return _;
+      var res = op === '+' ? px1 + px2 : px1 - px2;
+      return Number(res.toFixed(4)) + 'px';
+    });
+  }
+
+  function adjustStrictBoundValue(rawVal, deltaPx) {
+    var trimmed = rawVal.trim();
+    var m = trimmed.match(/^([0-9]*\.?[0-9]+)\s*(px|rem|em)$/i);
+    if (!m) return trimmed;
+    var num = parseFloat(m[1]);
+    var unit = m[2].toLowerCase();
+    var px = unit === 'px' ? num : num * 16;
+    var adjusted = Math.max(0, px + deltaPx);
+    return Number(adjusted.toFixed(4)) + 'px';
+  }
+
+  function normalizeRangeProp(prop) {
+    var p = prop.toLowerCase();
+    if (p === 'inline-size') return 'width';
+    if (p === 'block-size') return 'height';
+    return p;
+  }
+
+  function convertSingleComparison(propRaw, op, valRaw) {
+    var prop = normalizeRangeProp(propRaw);
+    var val = valRaw.trim();
+    if (prop === 'resolution') {
+      var dpiMatch = val.match(/^([0-9.]+)\s*dpi$/i);
+      if (dpiMatch && (op === '>=' || op === '>')) {
+        var ratio = Number((parseFloat(dpiMatch[1]) / 96).toFixed(2));
+        return '(-webkit-min-device-pixel-ratio: ' + ratio + ')';
+      }
+      var dppxMatch = val.match(/^([0-9.]+)\s*(?:dppx|x)$/i);
+      if (dppxMatch && (op === '>=' || op === '>')) {
+        return '(-webkit-min-device-pixel-ratio: ' + dppxMatch[1] + ')';
+      }
+    }
+    if (op === '>=') return '(min-' + prop + ': ' + val + ')';
+    if (op === '<=') return '(max-' + prop + ': ' + val + ')';
+    if (op === '>') return '(min-' + prop + ': ' + adjustStrictBoundValue(val, 0.02) + ')';
+    if (op === '<') return '(max-' + prop + ': ' + adjustStrictBoundValue(val, -0.02) + ')';
+    return '(' + prop + ': ' + val + ')';
+  }
+
+  function flipOp(op) {
+    if (op === '<') return '>';
+    if (op === '<=') return '>=';
+    if (op === '>') return '<';
+    if (op === '>=') return '<=';
+    return op;
+  }
+
+  /**
+   * Converts a `@media ...` prelude containing CSS Media Queries Level 4 range syntax
+   * (e.g. `(width>=768px)`, `(width<=calc(48rem - .02px))`, `(544px <= width < 1012px)`)
+   * into Safari 15 compatible `(min-width: ...)` / `(max-width: ...)` syntax.
+   */
+  function convertMediaPreludeRanges(prelude) {
+    if (prelude.indexOf('<') === -1 && prelude.indexOf('>') === -1) return prelude;
+    var out = evalSimpleMediaCalc(prelude);
+
+    // 1. Double-sided range: `(544px <= width <= 768px)` or `(544px <= width < 1012px)`
+    out = out.replace(
+      /\(\s*([^()<>=\s]+)\s*(<=|<|>=|>)\s*(width|height|device-width|device-height|inline-size|block-size|aspect-ratio)\s*(<=|<|>=|>)\s*([^()<>]+?)\s*\)/gi,
+      function (_, leftVal, op1, prop, op2, rightVal) {
+        return (
+          convertSingleComparison(prop, flipOp(op1), leftVal) +
+          ' and ' +
+          convertSingleComparison(prop, op2, rightVal)
+        );
+      }
+    );
+
+    // 2. Standard single-sided: `(width >= 768px)`, `(width<=767.98px)`, `(resolution>=192dpi)`
+    out = out.replace(
+      /\(\s*(width|height|device-width|device-height|inline-size|block-size|resolution|aspect-ratio)\s*(<=|<|>=|>)\s*([^()<>]+?)\s*\)/gi,
+      function (_, prop, op, val) {
+        return convertSingleComparison(prop, op, val);
+      }
+    );
+
+    // 3. Reversed single-sided: `(768px <= width)`
+    out = out.replace(
+      /\(\s*([^()<>=\s]+)\s*(<=|<|>=|>)\s*(width|height|device-width|device-height|inline-size|block-size|resolution|aspect-ratio)\s*\)/gi,
+      function (_, val, op, prop) {
+        return convertSingleComparison(prop, flipOp(op), val);
+      }
+    );
+
+    return out;
+  }
+
+  /**
    * Transform unsupported modern CSS syntax for older iOS 15 WebKit:
-   * - Unwraps `@container (...) { ... }` into `@media (...) { ... }` when container queries aren't supported (all iOS 15 including 15.7)
-   * - Unwraps `@layer name { ... }` when cascade layers aren't supported (iOS 15.0 - 15.3)
-   * - Adds `vh` fallback for `100dvh`/`svh`/`lvh` when dynamic viewport units aren't supported (iOS 15.0 - 15.3)
+   * - Unwraps `@container (...) { ... }` into `@media (...) { ... }` (all iOS 15 including 15.7)
+   * - Converts Media Queries Level 4 range syntax `(width >= 768px)` & `calc()` in `@media` (critical for GitHub & Tailwind v4 / LightningCSS on iOS 15.7!)
+   * - Converts `overflow: clip` -> `overflow: hidden` (missing on iOS 15.7; added in Safari 16.0)
+   * - Rewrites unescaped `:popover-open` pseudo-class -> `.\:popover-open` so popover polyfill rules aren't dropped on iOS 15.7
+   * - Unwraps `@layer name { ... }` and `100dvh` when needed (iOS 15.0 - 15.3)
    */
   function transformCssForLegacyWebKit(cssText, caps) {
     if (typeof cssText !== 'string' || !cssText) return cssText;
     var out = cssText;
 
-    // Container queries fallback (missing on iOS 15.7!)
+    // 1. Container queries fallback (missing on iOS 15.7!)
     if (!caps.supportsContainerQueries && out.indexOf('@container') !== -1) {
-      // Convert `@container optionalName (min-width: 400px)` -> `@media (min-width: 400px)`
-      out = out.replace(/@container\s+(?:[a-zA-Z0-9_-]+\s+)?(\([^{]+\))\s*\{/g, '@media $1 {');
-      // Replace container query units `cqw`/`cqi` with `vw` fallback
+      out = out.replace(/@container\s+(?:[a-zA-Z0-9_-]+\s+)?(\([^{]+)\{/g, function (_, cond) {
+        return '@media ' + cond.trim() + ' {';
+      });
       out = out.replace(/(\d+(?:\.\d+)?)(?:cqw|cqi)\b/g, '$1vw');
       out = out.replace(/(\d+(?:\.\d+)?)(?:cqh|cqb)\b/g, '$1vh');
     }
 
-    // Cascade layers fallback (only needed on iOS 15.0-15.3; skipped automatically on 15.7)
+    // 2. CSS Media Queries Level 4 Range Syntax (`@media (width>=768px)`) -> Safari 15.6 lacks this (Safari 16.4+)!
+    if (caps.supportsMediaRange === false && out.indexOf('@media') !== -1 && (out.indexOf('<') !== -1 || out.indexOf('>') !== -1)) {
+      out = out.replace(/@media\s*([^{]+)\{/g, function (full, prelude) {
+        if (prelude.indexOf('<') === -1 && prelude.indexOf('>') === -1) return full;
+        return '@media ' + convertMediaPreludeRanges(prelude).trim() + '{';
+      });
+    }
+
+    // 3. `overflow: clip` / `overflow-x: clip` / `overflow-y: clip` fallback (Safari 16.0+)
+    if (caps.supportsOverflowClip === false && out.indexOf('clip') !== -1) {
+      out = out.replace(/\b(overflow(?:-[xy])?\s*:\s*)clip\b/g, '$1hidden');
+    }
+
+    // 4. `:popover-open` pseudo-class fallback (Safari 17.0+; prevents selector invalidation on GitHub Primer CSS)
+    if (caps.supportsPopover === false && out.indexOf(':popover-open') !== -1) {
+      out = out.replace(/(^|[^\\]):popover-open\b/g, '$1.\\:popover-open');
+    }
+
+    // 5. Cascade layers fallback (only needed on iOS 15.0-15.3; skipped automatically on 15.7)
     if (!caps.supportsCascadeLayers && out.indexOf('@layer') !== -1) {
-      // Remove `@layer a, b, c;` order declarations
       out = out.replace(/@layer\s+[^{;]+;/g, '');
-      // Unwrap `@layer name { ... }` by replacing `@layer name {` with `@media all {` (keeps balanced braces!)
       out = out.replace(/@layer(?:\s+[a-zA-Z0-9_.-]+)?\s*\{/g, '@media all {');
     }
 
-    // Dynamic viewport unit fallback (only needed on iOS 15.0-15.3; skipped on 15.7)
+    // 6. Dynamic viewport unit fallback (only needed on iOS 15.0-15.3; skipped on 15.7)
     if (!caps.supportsDvh && /\d+(?:\.\d+)?[dsl]vh\b/.test(out)) {
       out = out.replace(/(\d+(?:\.\d+)?)[dsl]vh\b/g, 'calc(var(--slf-dvh, 1vh) * $1)');
     }
@@ -659,33 +778,72 @@
 
   function detectCssCapabilities(g) {
     var cssSupports = g.CSS && typeof g.CSS.supports === 'function' ? g.CSS.supports.bind(g.CSS) : null;
+    var supportsMediaRange = false;
+    try {
+      if (typeof g.matchMedia === 'function') {
+        supportsMediaRange = Boolean(g.matchMedia('(width >= 0px)').matches);
+      }
+    } catch (_) {}
+
     if (!cssSupports) {
       return {
         supportsContainerQueries: false,
+        supportsMediaRange: supportsMediaRange,
+        supportsOverflowClip: false,
+        supportsPopover: false,
         supportsCascadeLayers: true,
         supportsDvh: true
       };
     }
     var supportsContainerQueries = false;
+    var supportsOverflowClip = false;
+    var supportsPopover = false;
     var supportsDvh = false;
     var supportsCascadeLayers = false;
     try {
       supportsContainerQueries = cssSupports('container-type', 'inline-size');
     } catch (_) {}
     try {
+      supportsOverflowClip = cssSupports('overflow', 'clip');
+    } catch (_) {}
+    try {
+      supportsPopover = cssSupports('selector(:popover-open)');
+    } catch (_) {}
+    try {
       supportsDvh = cssSupports('height', '100dvh');
     } catch (_) {}
     try {
-      // `:has()` and `@layer` both landed in Safari 15.4 alongside `100dvh`
       supportsCascadeLayers = supportsDvh || cssSupports('selector(:has(*))');
     } catch (_) {
       supportsCascadeLayers = supportsDvh;
     }
     return {
       supportsContainerQueries: supportsContainerQueries,
+      supportsMediaRange: supportsMediaRange,
+      supportsOverflowClip: supportsOverflowClip,
+      supportsPopover: supportsPopover,
       supportsCascadeLayers: supportsCascadeLayers,
       supportsDvh: supportsDvh
     };
+  }
+
+  function rebaseRelativeCssUrls(cssText, baseHref, URLCtor) {
+    if (!baseHref || !URLCtor || cssText.indexOf('url(') === -1) return cssText;
+    return cssText.replace(/url\(\s*(['"]?)([^'")\s]+)\1\s*\)/gi, function (full, quote, rawUrl) {
+      if (
+        !rawUrl ||
+        rawUrl.charAt(0) === '#' ||
+        /^(?:data:|blob:|https?:|\/\/)/i.test(rawUrl)
+      ) {
+        return full;
+      }
+      try {
+        var abs = new URLCtor(rawUrl, baseHref).href;
+        return 'url(' + quote + abs + quote + ')';
+      } catch (_) {
+        return full;
+      }
+    });
   }
 
   function installCssAndViewportFixes(g, options, applied) {
@@ -693,6 +851,21 @@
     if (!doc) return;
 
     var caps = detectCssCapabilities(g);
+
+    // 0. Patch `window.matchMedia` for Media Queries Level 4 range syntax (`(width >= 768px)`) on iOS 15.0-16.3
+    if (options.fixCss !== false && caps.supportsMediaRange === false && typeof g.matchMedia === 'function') {
+      try {
+        var nativeMatchMedia = g.matchMedia.bind(g);
+        g.matchMedia = function matchMedia(query) {
+          var q =
+            typeof query === 'string' && (query.indexOf('<') !== -1 || query.indexOf('>') !== -1)
+              ? convertMediaPreludeRanges(query)
+              : query;
+          return nativeMatchMedia(q);
+        };
+        applied.push('matchMediaRange');
+      } catch (_) {}
+    }
 
     // 1. Live `--slf-dvh` variable & keyboard focus/blur scroll restoration (WebKit Bug 238047 on iOS 15.7)
     if (options.fixViewportAndKeyboard !== false) {
@@ -766,8 +939,31 @@
       applied.push('KeyboardScrollFix');
     }
 
-    // 2. Patch inline `<style>` tags when container queries or legacy CSS features need downgrading
-    if (options.fixCss !== false && (!caps.supportsContainerQueries || !caps.supportsCascadeLayers || !caps.supportsDvh)) {
+    // 2. Patch BOTH inline `<style>` tags AND external `<link rel="stylesheet">` files
+    var needsCssTransform =
+      !caps.supportsMediaRange ||
+      !caps.supportsContainerQueries ||
+      !caps.supportsOverflowClip ||
+      !caps.supportsPopover ||
+      !caps.supportsCascadeLayers ||
+      !caps.supportsDvh;
+
+    if (options.fixCss !== false && needsCssTransform) {
+      if (!caps.supportsPopover && doc.createElement) {
+        var targetHead = doc.head || doc.documentElement;
+        if (targetHead && !(doc.getElementById && doc.getElementById('__slf_popover_ua__'))) {
+          var uaStyle = doc.createElement('style');
+          uaStyle.id = '__slf_popover_ua__';
+          uaStyle.__slfPatched = true;
+          uaStyle.textContent = '[popover]:not(.\\:popover-open):not([open]){display:none}';
+          if (targetHead.firstChild && targetHead.insertBefore) {
+            targetHead.insertBefore(uaStyle, targetHead.firstChild);
+          } else if (targetHead.appendChild) {
+            targetHead.appendChild(uaStyle);
+          }
+        }
+      }
+
       var patchStyleNode = function (node) {
         if (!node || node.tagName !== 'STYLE' || node.__slfPatched) return;
         node.__slfPatched = true;
@@ -779,36 +975,122 @@
         }
       };
 
-      var scanStyles = function () {
+      var patchedLinkCount = 0;
+      var patchLinkNode = function (link) {
+        if (!link || link.tagName !== 'LINK' || link.__slfPatched) return;
+        var rel = (link.getAttribute ? link.getAttribute('rel') : link.rel) || '';
+        if (rel.toLowerCase().indexOf('stylesheet') === -1) return;
+        var href = link.href || (link.getAttribute && link.getAttribute('href'));
+        if (!href || typeof g.fetch !== 'function') return;
+        if (link.disabled) return;
+
+        link.__slfPatched = true;
+        var isSameOrigin = false;
+        try {
+          isSameOrigin =
+            new g.URL(href, g.location ? g.location.href : undefined).origin ===
+            (g.location && g.location.origin);
+        } catch (_) {}
+
+        g.fetch(href, {
+          credentials: isSameOrigin ? 'same-origin' : 'omit',
+          cache: 'force-cache'
+        })
+          .then(function (res) {
+            if (!res || !res.ok) return null;
+            return res.text();
+          })
+          .then(function (rawCss) {
+            if (!rawCss || !link.parentNode) return;
+            var transformed = transformCssForLegacyWebKit(rawCss, caps);
+            if (transformed === rawCss) return;
+
+            var rebased = rebaseRelativeCssUrls(transformed, href, g.URL);
+            var replacementStyle = doc.createElement('style');
+            replacementStyle.__slfPatched = true;
+            if (replacementStyle.setAttribute) {
+              replacementStyle.setAttribute('data-slf-href', href);
+              var mediaAttr = link.getAttribute && link.getAttribute('media');
+              if (mediaAttr) {
+                replacementStyle.setAttribute('media', convertMediaPreludeRanges(mediaAttr));
+              }
+            }
+            replacementStyle.textContent = rebased;
+
+            if (link.parentNode.insertBefore) {
+              link.parentNode.insertBefore(replacementStyle, link.nextSibling || null);
+            } else {
+              link.parentNode.appendChild(replacementStyle);
+            }
+            link.disabled = true;
+            if (link.remove) link.remove();
+
+            patchedLinkCount++;
+            var tagPrefix = 'ExternalCSS(';
+            var idx = -1;
+            for (var m = 0; m < applied.length; m++) {
+              if (applied[m].indexOf(tagPrefix) === 0) {
+                idx = m;
+                break;
+              }
+            }
+            var label = 'ExternalCSS(' + patchedLinkCount + ')';
+            if (idx === -1) applied.push(label);
+            else applied[idx] = label;
+
+            if (typeof doc.dispatchEvent === 'function' && typeof g.CustomEvent === 'function') {
+              doc.dispatchEvent(new g.CustomEvent('__SafariLegacyFixPing__'));
+            }
+          })
+          .catch(function () {});
+      };
+
+      var scanAllCssNodes = function () {
         if (!doc.querySelectorAll) return;
         var styles = doc.querySelectorAll('style');
         for (var i = 0; i < styles.length; i++) patchStyleNode(styles[i]);
+        var links = doc.querySelectorAll('link[rel~="stylesheet"][href], link[rel="stylesheet"][href]');
+        for (var j = 0; j < links.length; j++) patchLinkNode(links[j]);
       };
 
-      if (doc.readyState === 'loading') {
-        doc.addEventListener('DOMContentLoaded', scanStyles, { once: true });
-      } else {
-        scanStyles();
+      scanAllCssNodes();
+      if (doc.readyState === 'loading' && doc.addEventListener) {
+        doc.addEventListener('DOMContentLoaded', scanAllCssNodes, { once: true });
       }
 
       if (typeof g.MutationObserver === 'function' && doc.documentElement) {
         var obs = new g.MutationObserver(function (mutations) {
           for (var i = 0; i < mutations.length; i++) {
-            var added = mutations[i].addedNodes;
+            var mut = mutations[i];
+            if (mut.type === 'attributes' && mut.target && mut.target.tagName === 'LINK') {
+              mut.target.__slfPatched = false;
+              patchLinkNode(mut.target);
+              continue;
+            }
+            var added = mut.addedNodes;
+            if (!added) continue;
             for (var j = 0; j < added.length; j++) {
               var n = added[j];
               if (!n || n.nodeType !== 1) continue;
               if (n.tagName === 'STYLE') patchStyleNode(n);
+              else if (n.tagName === 'LINK') patchLinkNode(n);
               else if (n.querySelectorAll) {
-                var inner = n.querySelectorAll('style');
-                for (var k = 0; k < inner.length; k++) patchStyleNode(inner[k]);
+                var innerS = n.querySelectorAll('style');
+                for (var k = 0; k < innerS.length; k++) patchStyleNode(innerS[k]);
+                var innerL = n.querySelectorAll('link[rel~="stylesheet"][href], link[rel="stylesheet"][href]');
+                for (var l = 0; l < innerL.length; l++) patchLinkNode(innerL[l]);
               }
             }
           }
         });
-        obs.observe(doc.documentElement, { childList: true, subtree: true });
+        obs.observe(doc.documentElement, {
+          childList: true,
+          subtree: true,
+          attributes: true,
+          attributeFilter: ['href', 'disabled']
+        });
       }
-      applied.push('CSSContainerFallback');
+      applied.push('CSSMediaRange&ContainerFix');
     }
   }
 
