@@ -1,0 +1,136 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>SafariReborn iOS 15 Safari 内核修复在线验收页</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      --bg: #f2f2f7;
+      --card: #ffffff;
+      --text: #1c1c1e;
+      --sub: #6e6e73;
+      --ok: #34c759;
+      --miss: #ff3b30;
+      --accent: #007aff;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root { --bg: #000; --card: #1c1c1e; --text: #f2f2f7; --sub: #98989d; }
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      padding: 18px 16px 40px;
+      max-width: 560px;
+      margin: 0 auto;
+    }
+    .status-banner {
+      border-radius: 14px;
+      padding: 14px 16px;
+      margin-bottom: 14px;
+      font-weight: 600;
+    }
+    .status-banner.active { background: rgba(52,199,89,0.16); color: var(--ok); }
+    .status-banner.inactive { background: rgba(255,59,48,0.15); color: var(--miss); }
+    .card {
+      background: var(--card);
+      border-radius: 14px;
+      padding: 14px 16px;
+      margin-bottom: 14px;
+    }
+    h1 { font-size: 21px; margin-bottom: 6px; }
+    .sub { font-size: 13px; color: var(--sub); margin-bottom: 14px; }
+    .row {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      padding: 8px 0;
+      border-bottom: 1px solid rgba(120,120,128,0.16);
+      font-size: 13px;
+    }
+    .row:last-child { border-bottom: none; }
+    .mono { font-family: ui-monospace, Menlo, monospace; }
+    .ok { color: var(--ok); font-weight: 700; }
+    .miss { color: var(--miss); font-weight: 700; }
+    .btn {
+      width: 100%;
+      border: none;
+      border-radius: 11px;
+      padding: 12px;
+      background: var(--accent);
+      color: #fff;
+      font-size: 15px;
+      font-weight: 600;
+      margin-bottom: 14px;
+    }
+  </style>
+</head>
+<body>
+  <h1>SafariReborn 在线验收页</h1>
+  <p class="sub">用于在 iOS 15.7 原版 Safari 中实时检测现代 WebKit 特性是否已全部补齐生效</p>
+
+  <div id="banner" class="status-banner inactive">检测中…</div>
+
+  <button class="btn" id="openPanelBtn" type="button">打开 SafariReborn 控制面板（也可三指轻点屏幕）</button>
+
+  <div class="card">
+    <div style="font-size:13px;font-weight:600;margin-bottom:6px;">当前浏览器 User-Agent：</div>
+    <div id="uaBox" class="mono" style="font-size:11.5px;color:var(--sub);word-break:break-all;"></div>
+  </div>
+
+  <div class="card" id="list"></div>
+
+  <script>
+    (function () {
+      var active = Boolean(window.__SAFARI_LEGACY_FIX_INSTALLED__);
+      var banner = document.getElementById('banner');
+      if (active) {
+        var count = (window.__SAFARI_LEGACY_FIX_REPORT__ && window.__SAFARI_LEGACY_FIX_REPORT__.applied.length) || 0;
+        banner.className = 'status-banner active';
+        banner.textContent = '✅ SafariReborn 已在 document_start 成功生效（本页补齐 ' + count + ' 项缺失特性）';
+      } else {
+        banner.className = 'status-banner inactive';
+        banner.textContent = '❌ 尚未检测到 SafariReborn 脚本生效（请确认已在 Userscripts / Stay 中启用并允许所有网站）';
+      }
+
+      document.getElementById('uaBox').textContent = navigator.userAgent;
+
+      document.getElementById('openPanelBtn').addEventListener('click', function () {
+        if (window.__SafariReborn__ && typeof window.__SafariReborn__.openPanel === 'function') {
+          window.__SafariReborn__.openPanel();
+        } else {
+          alert('当前页面尚未加载 SafariReborn.user.js 脚本！');
+        }
+      });
+
+      var checks = [
+        ['Array.prototype.toSorted (Safari 16.0+)', function () { return [3,1,2].toSorted().join(',') === '1,2,3'; }],
+        ['Array.prototype.toReversed (Safari 16.0+)', function () { return [1,2,3].toReversed().join(',') === '3,2,1'; }],
+        ['Array.prototype.toSpliced (Safari 16.0+)', function () { return [1,2,3].toSpliced(1,1,9).join(',') === '1,9,3'; }],
+        ['Array.prototype.with (Safari 16.0+)', function () { return [1,2,3].with(-1, 8).join(',') === '1,2,8'; }],
+        ['AbortSignal.timeout (Safari 16.0+)', function () { return typeof AbortSignal.timeout === 'function'; }],
+        ['URL.canParse (Safari 17.0+)', function () { return URL.canParse('https://apple.com') === true; }],
+        ['Set.prototype.union (Safari 17.0+)', function () { return new Set([1]).union(new Set([2])).size === 2; }],
+        ['Object.groupBy (Safari 17.4+)', function () { return Object.groupBy([{k:'a'}], function(x){return x.k;}).a.length === 1; }],
+        ['Map.groupBy (Safari 17.4+)', function () { return typeof Map.groupBy === 'function'; }],
+        ['Promise.withResolvers (Safari 17.4+)', function () { return typeof Promise.withResolvers === 'function'; }],
+        ['Iterator.prototype.toArray (Safari 18.2+)', function () { return [1,2].values().map(function(x){return x*2;}).toArray().join(',') === '2,4'; }],
+        ['Promise.try (Safari 18.2+)', function () { return typeof Promise.try === 'function'; }],
+        ['RegExp.escape (Safari 18.2+)', function () { return typeof RegExp.escape === 'function'; }],
+        ['requestIdleCallback', function () { return typeof window.requestIdleCallback === 'function'; }]
+      ];
+
+      document.getElementById('list').innerHTML = checks.map(function (c) {
+        var pass = false;
+        try { pass = Boolean(c[1]()); } catch (_) {}
+        return '<div class="row"><span class="mono">' + c[0] + '</span>' +
+          (pass ? '<span class="ok">✅ 可用</span>' : '<span class="miss">❌ 缺失</span>') +
+          '</div>';
+      }).join('');
+    })();
+  </script>
+</body>
+</html>

@@ -93,5 +93,6 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           files: |
+            userscript/SafariReborn.user.js
             dist/SafariReborn.tipa
             dist/SafariReborn.ipa

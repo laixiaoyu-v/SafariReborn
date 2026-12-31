@@ -1,0 +1,1245 @@
+// ==UserScript==
+// @name         SafariReborn (iOS 15 Safari 内核修复)
+// @namespace    https://github.com/laixiaoyu-v/SafariReborn
+// @version      1.1.0
+// @description  免越狱修复 iOS 15 (15.0-15.8) Safari 内核老旧导致的现代网页白屏、ES2023-2025 API 缺失、@container 失效、软键盘收起错位与版本过低拦截（三指轻点屏幕呼出控制面板）
+// @author       SafariReborn
+// @match        http://*/*
+// @match        https://*/*
+// @run-at       document-start
+// @inject-into  page
+// @weight       999
+// @grant        none
+// @updateURL    https://raw.githubusercontent.com/laixiaoyu-v/SafariReborn/main/userscript/SafariReborn.meta.js
+// @downloadURL  https://raw.githubusercontent.com/laixiaoyu-v/SafariReborn/main/userscript/SafariReborn.user.js
+// ==/UserScript==
+
+(function () {
+  'use strict';
+
+  var pageGlobal = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;
+  if (pageGlobal.__SAFARI_LEGACY_FIX_INSTALLED__) return;
+
+  var SITE_STORE_NAME = '__safari_reborn_cfg_v1__';
+  var siteCfg = {
+    enabled: true,
+    fixJs: true,
+    fixCss: true,
+    fixViewportAndKeyboard: true,
+    spoofUa: false
+  };
+
+  try {
+    var saved = pageGlobal.localStorage.getItem(SITE_STORE_NAME);
+    if (saved) {
+      var parsed = JSON.parse(saved);
+      siteCfg.enabled = parsed.enabled !== false;
+      siteCfg.fixJs = parsed.fixJs !== false;
+      siteCfg.fixCss = parsed.fixCss !== false;
+      siteCfg.fixViewportAndKeyboard = parsed.fixViewportAndKeyboard !== false;
+      siteCfg.spoofUa = parsed.spoofUa === true;
+    }
+  } catch (_) {}
+
+  pageGlobal.__SAFARI_LEGACY_FIX_AUTO_RUN__ = false;
+
+  // --- 1. Core Polyfills & CSS/Viewport Engine ---
+/**
+ * SafariLegacyFix - Main World Polyfill & CSS/Viewport Engine
+ * Target: iOS 15.0 - 15.8 (Specially tuned for iOS 15.7 / Safari 15.6 / WebKit 613)
+ *
+ * This module exports `installLegacyFixes(globalObj, options)` so it can both:
+ * 1. Run synchronously at `document_start` inside the page's MAIN world
+ * 2. Be thoroughly unit-tested inside a simulated iOS 15.7 / 15.0 VM context in Node.js
+ */
+(function (root, factory) {
+  if (typeof module === 'object' && module.exports) {
+    module.exports = factory();
+  } else {
+    var api = factory();
+    root.__SafariLegacyFixFactory__ = api;
+    if (root.__SAFARI_LEGACY_FIX_AUTO_RUN__ !== false) {
+      api.installLegacyFixes(root, root.__SAFARI_LEGACY_FIX_CONFIG__ || {});
+    }
+  }
+})(typeof globalThis !== 'undefined' ? globalThis : typeof window !== 'undefined' ? window : this, function () {
+  'use strict';
+
+  var MODERN_IOS_UA =
+    'Mozilla/5.0 (iPhone; CPU iPhone OS 17_6 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.6 Mobile/15E148 Safari/604.1';
+
+  function defineMethod(target, name, fn) {
+    if (!target || target[name] !== undefined) return false;
+    try {
+      Object.defineProperty(target, name, {
+        value: fn,
+        writable: true,
+        configurable: true,
+        enumerable: false
+      });
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  function installJsPolyfills(g, applied) {
+    var Obj = g.Object;
+    var Arr = g.Array;
+    var Str = g.String;
+    var Prom = g.Promise;
+    var SetCtor = g.Set;
+    var MapCtor = g.Map;
+    var RegExpCtor = g.RegExp;
+
+    // 1. Object.hasOwn (missing in iOS 15.0-15.3, native in 15.7)
+    if (defineMethod(Obj, 'hasOwn', function hasOwn(obj, prop) {
+      if (obj == null) throw new g.TypeError('Cannot convert undefined or null to object');
+      return Obj.prototype.hasOwnProperty.call(Obj(obj), prop);
+    })) {
+      applied.push('Object.hasOwn');
+    }
+
+    // 2. Object.groupBy & Map.groupBy (missing across ALL iOS 15 including 15.7; added in 17.4)
+    if (defineMethod(Obj, 'groupBy', function groupBy(items, callbackFn) {
+      if (items == null) throw new g.TypeError('Object.groupBy called on null or undefined');
+      if (typeof callbackFn !== 'function') throw new g.TypeError('callbackFn must be a function');
+      var result = Obj.create(null);
+      var k = 0;
+      for (var item of items) {
+        var key = callbackFn(item, k++);
+        var propKey = typeof key === 'symbol' ? key : Str(key);
+        if (!Obj.prototype.hasOwnProperty.call(result, propKey)) {
+          result[propKey] = [item];
+        } else {
+          result[propKey].push(item);
+        }
+      }
+      return result;
+    })) {
+      applied.push('Object.groupBy');
+    }
+
+    if (MapCtor && defineMethod(MapCtor, 'groupBy', function groupBy(items, callbackFn) {
+      if (items == null) throw new g.TypeError('Map.groupBy called on null or undefined');
+      if (typeof callbackFn !== 'function') throw new g.TypeError('callbackFn must be a function');
+      var map = new MapCtor();
+      var k = 0;
+      for (var item of items) {
+        var key = callbackFn(item, k++);
+        var bucket = map.get(key);
+        if (!bucket) {
+          map.set(key, [item]);
+        } else {
+          bucket.push(item);
+        }
+      }
+      return map;
+    })) {
+      applied.push('Map.groupBy');
+    }
+
+    // 3. Array / String / TypedArray .at(), .findLast(), .findLastIndex() (15.0-15.3 fallback)
+    function atImpl(n) {
+      var O = Obj(this);
+      var len = O.length >>> 0;
+      var relativeIndex = g.Math.trunc(Number(n) || 0);
+      var k = relativeIndex >= 0 ? relativeIndex : len + relativeIndex;
+      if (k < 0 || k >= len) return undefined;
+      return O[k];
+    }
+
+    if (defineMethod(Arr.prototype, 'at', atImpl)) applied.push('Array.prototype.at');
+    if (defineMethod(Str.prototype, 'at', atImpl)) applied.push('String.prototype.at');
+
+    function findLastImpl(predicate, thisArg) {
+      if (this == null) throw new g.TypeError('this is null or not defined');
+      if (typeof predicate !== 'function') throw new g.TypeError('predicate must be a function');
+      var O = Obj(this);
+      var len = O.length >>> 0;
+      for (var k = len - 1; k >= 0; k--) {
+        var val = O[k];
+        if (predicate.call(thisArg, val, k, O)) return val;
+      }
+      return undefined;
+    }
+
+    function findLastIndexImpl(predicate, thisArg) {
+      if (this == null) throw new g.TypeError('this is null or not defined');
+      if (typeof predicate !== 'function') throw new g.TypeError('predicate must be a function');
+      var O = Obj(this);
+      var len = O.length >>> 0;
+      for (var k = len - 1; k >= 0; k--) {
+        if (predicate.call(thisArg, O[k], k, O)) return k;
+      }
+      return -1;
+    }
+
+    if (defineMethod(Arr.prototype, 'findLast', findLastImpl)) applied.push('Array.prototype.findLast');
+    if (defineMethod(Arr.prototype, 'findLastIndex', findLastIndexImpl)) applied.push('Array.prototype.findLastIndex');
+
+    // 4. ES2023 Change Array by Copy: toSorted, toReversed, toSpliced, with (CRITICAL for iOS 15.7!)
+    if (defineMethod(Arr.prototype, 'toSorted', function toSorted(compareFn) {
+      if (compareFn !== undefined && typeof compareFn !== 'function') {
+        throw new g.TypeError('Comparefn must be a function');
+      }
+      var O = Obj(this);
+      var len = O.length >>> 0;
+      var copy = new Arr(len);
+      for (var i = 0; i < len; i++) copy[i] = O[i];
+      return compareFn !== undefined ? copy.sort(compareFn) : copy.sort();
+    })) {
+      applied.push('Array.prototype.toSorted');
+    }
+
+    if (defineMethod(Arr.prototype, 'toReversed', function toReversed() {
+      var O = Obj(this);
+      var len = O.length >>> 0;
+      var copy = new Arr(len);
+      for (var i = 0; i < len; i++) copy[i] = O[len - 1 - i];
+      return copy;
+    })) {
+      applied.push('Array.prototype.toReversed');
+    }
+
+    if (defineMethod(Arr.prototype, 'toSpliced', function toSpliced(start, skipCount) {
+      var O = Obj(this);
+      var len = O.length >>> 0;
+      var copy = new Arr(len);
+      for (var i = 0; i < len; i++) copy[i] = O[i];
+      var args = Arr.prototype.slice.call(arguments);
+      Arr.prototype.splice.apply(copy, args);
+      return copy;
+    })) {
+      applied.push('Array.prototype.toSpliced');
+    }
+
+    if (defineMethod(Arr.prototype, 'with', function arrayWith(index, value) {
+      var O = Obj(this);
+      var len = O.length >>> 0;
+      var rel = g.Math.trunc(Number(index) || 0);
+      var actual = rel < 0 ? len + rel : rel;
+      if (actual < 0 || actual >= len) throw new g.RangeError('Invalid index : ' + index);
+      var copy = new Arr(len);
+      for (var i = 0; i < len; i++) copy[i] = i === actual ? value : O[i];
+      return copy;
+    })) {
+      applied.push('Array.prototype.with');
+    }
+
+    // TypedArray immutable methods (iOS 15.7 lacks toSorted/toReversed/with on TypedArray)
+    var TypedArrayProto = g.Uint8Array ? Obj.getPrototypeOf(g.Uint8Array.prototype) : null;
+    if (TypedArrayProto) {
+      defineMethod(TypedArrayProto, 'at', atImpl);
+      defineMethod(TypedArrayProto, 'findLast', findLastImpl);
+      defineMethod(TypedArrayProto, 'findLastIndex', findLastIndexImpl);
+      if (defineMethod(TypedArrayProto, 'toSorted', function toSorted(compareFn) {
+        if (compareFn !== undefined && typeof compareFn !== 'function') {
+          throw new g.TypeError('Comparefn must be a function');
+        }
+        var copy = new this.constructor(this);
+        return compareFn !== undefined ? copy.sort(compareFn) : copy.sort();
+      })) {
+        applied.push('TypedArray.prototype.toSorted');
+      }
+      defineMethod(TypedArrayProto, 'toReversed', function toReversed() {
+        var copy = new this.constructor(this);
+        return copy.reverse();
+      });
+      defineMethod(TypedArrayProto, 'with', function typedWith(index, value) {
+        var len = this.length >>> 0;
+        var rel = g.Math.trunc(Number(index) || 0);
+        var actual = rel < 0 ? len + rel : rel;
+        if (actual < 0 || actual >= len) throw new g.RangeError('Invalid index');
+        var copy = new this.constructor(this);
+        copy[actual] = value;
+        return copy;
+      });
+    }
+
+    // 5. Promise.withResolvers & Promise.try (CRITICAL for PDF.js v4+ & modern AI web apps on iOS 15.7)
+    if (Prom && defineMethod(Prom, 'withResolvers', function withResolvers() {
+      var resolve, reject;
+      var promise = new this(function (res, rej) {
+        resolve = res;
+        reject = rej;
+      });
+      return { promise: promise, resolve: resolve, reject: reject };
+    })) {
+      applied.push('Promise.withResolvers');
+    }
+
+    if (Prom && defineMethod(Prom, 'try', function promiseTry(callbackFn) {
+      if (typeof callbackFn !== 'function') {
+        return Prom.reject(new g.TypeError('Promise.try requires a function'));
+      }
+      var args = Arr.prototype.slice.call(arguments, 1);
+      return new this(function (resolve) {
+        resolve(callbackFn.apply(undefined, args));
+      });
+    })) {
+      applied.push('Promise.try');
+    }
+
+    // 6. URL.canParse & URL.parse (missing on iOS 15.7; added in Safari 17 / 18)
+    if (g.URL) {
+      if (defineMethod(g.URL, 'canParse', function canParse(url, base) {
+        try {
+          if (base !== undefined) {
+            new g.URL(url, base);
+          } else {
+            new g.URL(url);
+          }
+          return true;
+        } catch (_) {
+          return false;
+        }
+      })) {
+        applied.push('URL.canParse');
+      }
+
+      if (defineMethod(g.URL, 'parse', function parse(url, base) {
+        try {
+          return base !== undefined ? new g.URL(url, base) : new g.URL(url);
+        } catch (_) {
+          return null;
+        }
+      })) {
+        applied.push('URL.parse');
+      }
+    }
+
+    // 7. AbortSignal.timeout & AbortSignal.any (missing on iOS 15.7)
+    if (g.AbortSignal && g.AbortController) {
+      if (defineMethod(g.AbortSignal, 'timeout', function timeout(ms) {
+        var controller = new g.AbortController();
+        var err = typeof g.DOMException === 'function'
+          ? new g.DOMException('The operation timed out.', 'TimeoutError')
+          : new g.Error('TimeoutError');
+        g.setTimeout(function () {
+          try {
+            controller.abort(err);
+          } catch (_) {
+            controller.abort();
+          }
+        }, Number(ms) || 0);
+        return controller.signal;
+      })) {
+        applied.push('AbortSignal.timeout');
+      }
+
+      if (defineMethod(g.AbortSignal, 'any', function any(signals) {
+        var controller = new g.AbortController();
+        for (var sig of signals) {
+          if (!sig) continue;
+          if (sig.aborted) {
+            try {
+              controller.abort(sig.reason);
+            } catch (_) {
+              controller.abort();
+            }
+            return controller.signal;
+          }
+          sig.addEventListener(
+            'abort',
+            function onAbort(e) {
+              try {
+                controller.abort(e.target ? e.target.reason : undefined);
+              } catch (_) {
+                controller.abort();
+              }
+            },
+            { once: true, signal: controller.signal }
+          );
+        }
+        return controller.signal;
+      })) {
+        applied.push('AbortSignal.any');
+      }
+    }
+
+    // 8. ES2025 Set Methods (missing on iOS 15.7; added in Safari 17)
+    if (SetCtor && SetCtor.prototype) {
+      var toSetLikeKeys = function (other) {
+        if (other == null) throw new g.TypeError('Set operation requires an object');
+        if (other instanceof SetCtor || typeof other.keys === 'function') {
+          return Arr.from(other.keys());
+        }
+        if (typeof other[g.Symbol.iterator] === 'function') {
+          return Arr.from(other);
+        }
+        throw new g.TypeError('Invalid Set-like object');
+      };
+
+      var hasInOther = function (other, val) {
+        if (typeof other.has === 'function') return Boolean(other.has(val));
+        var list = toSetLikeKeys(other);
+        return list.indexOf(val) !== -1;
+      };
+
+      if (defineMethod(SetCtor.prototype, 'union', function union(other) {
+        var result = new SetCtor(this);
+        for (var item of toSetLikeKeys(other)) result.add(item);
+        return result;
+      })) {
+        applied.push('Set.prototype.union/*');
+      }
+
+      defineMethod(SetCtor.prototype, 'intersection', function intersection(other) {
+        var result = new SetCtor();
+        for (var item of this) {
+          if (hasInOther(other, item)) result.add(item);
+        }
+        return result;
+      });
+
+      defineMethod(SetCtor.prototype, 'difference', function difference(other) {
+        var result = new SetCtor(this);
+        for (var item of toSetLikeKeys(other)) result.delete(item);
+        return result;
+      });
+
+      defineMethod(SetCtor.prototype, 'symmetricDifference', function symmetricDifference(other) {
+        var result = new SetCtor(this);
+        for (var item of toSetLikeKeys(other)) {
+          if (this.has(item)) result.delete(item);
+          else result.add(item);
+        }
+        return result;
+      });
+
+      defineMethod(SetCtor.prototype, 'isSubsetOf', function isSubsetOf(other) {
+        for (var item of this) {
+          if (!hasInOther(other, item)) return false;
+        }
+        return true;
+      });
+
+      defineMethod(SetCtor.prototype, 'isSupersetOf', function isSupersetOf(other) {
+        for (var item of toSetLikeKeys(other)) {
+          if (!this.has(item)) return false;
+        }
+        return true;
+      });
+
+      defineMethod(SetCtor.prototype, 'isDisjointFrom', function isDisjointFrom(other) {
+        for (var item of this) {
+          if (hasInOther(other, item)) return false;
+        }
+        return true;
+      });
+    }
+
+    // 9. Iterator Helpers (missing on iOS 15.7; added in Safari 18.2)
+    try {
+      var IterProto = Obj.getPrototypeOf(Obj.getPrototypeOf([][g.Symbol.iterator]()));
+      if (IterProto && !('toArray' in IterProto)) {
+        defineMethod(IterProto, 'toArray', function toArray() {
+          var res = [];
+          for (var v of this) res.push(v);
+          return res;
+        });
+        defineMethod(IterProto, 'map', function* map(fn) {
+          var i = 0;
+          for (var v of this) yield fn(v, i++);
+        });
+        defineMethod(IterProto, 'filter', function* filter(fn) {
+          var i = 0;
+          for (var v of this) if (fn(v, i++)) yield v;
+        });
+        defineMethod(IterProto, 'take', function* take(limit) {
+          var max = g.Math.max(0, g.Math.trunc(Number(limit) || 0));
+          var i = 0;
+          if (max === 0) return;
+          for (var v of this) {
+            yield v;
+            if (++i >= max) break;
+          }
+        });
+        defineMethod(IterProto, 'drop', function* drop(limit) {
+          var skip = g.Math.max(0, g.Math.trunc(Number(limit) || 0));
+          var i = 0;
+          for (var v of this) {
+            if (i++ >= skip) yield v;
+          }
+        });
+        defineMethod(IterProto, 'flatMap', function* flatMap(fn) {
+          var i = 0;
+          for (var v of this) yield* fn(v, i++);
+        });
+        defineMethod(IterProto, 'forEach', function forEach(fn) {
+          var i = 0;
+          for (var v of this) fn(v, i++);
+        });
+        defineMethod(IterProto, 'some', function some(fn) {
+          var i = 0;
+          for (var v of this) if (fn(v, i++)) return true;
+          return false;
+        });
+        defineMethod(IterProto, 'every', function every(fn) {
+          var i = 0;
+          for (var v of this) if (!fn(v, i++)) return false;
+          return true;
+        });
+        defineMethod(IterProto, 'find', function find(fn) {
+          var i = 0;
+          for (var v of this) if (fn(v, i++)) return v;
+          return undefined;
+        });
+        defineMethod(IterProto, 'reduce', function reduce(fn, initial) {
+          var hasInit = arguments.length >= 2;
+          var acc = initial;
+          var i = 0;
+          for (var v of this) {
+            if (!hasInit) {
+              acc = v;
+              hasInit = true;
+            } else {
+              acc = fn(acc, v, i);
+            }
+            i++;
+          }
+          if (!hasInit) throw new g.TypeError('Reduce of empty iterator with no initial value');
+          return acc;
+        });
+        if (!g.Iterator) {
+          var IteratorCtor = function Iterator() {};
+          IteratorCtor.prototype = IterProto;
+          IteratorCtor.from = function from(obj) {
+            if (obj == null) throw new g.TypeError('Iterator.from requires an object');
+            if (typeof obj[g.Symbol.iterator] === 'function') return obj[g.Symbol.iterator]();
+            if (typeof obj.next === 'function') {
+              var wrap = (function* () {
+                while (true) {
+                  var step = obj.next();
+                  if (step.done) return;
+                  yield step.value;
+                }
+              })();
+              return wrap;
+            }
+            throw new g.TypeError('Object is not iterable');
+          };
+          g.Iterator = IteratorCtor;
+        }
+        applied.push('Iterator.helpers');
+      }
+    } catch (_) {}
+
+    // 10. RegExp.escape (ES2025)
+    if (RegExpCtor && defineMethod(RegExpCtor, 'escape', function escape(str) {
+      if (typeof str !== 'string') throw new g.TypeError('RegExp.escape requires a string');
+      return str.replace(/[\\^$.*+?()[\]{}|/\-]/g, '\\$&');
+    })) {
+      applied.push('RegExp.escape');
+    }
+
+    // 11. structuredClone (missing in 15.0-15.3, native in 15.7)
+    if (typeof g.structuredClone !== 'function') {
+      var cloneDeep = function (val, seen) {
+        if (val === null || typeof val !== 'object') return val;
+        if (seen.has(val)) return seen.get(val);
+        if (val instanceof g.Date) return new g.Date(val.getTime());
+        if (val instanceof RegExpCtor) return new RegExpCtor(val.source, val.flags);
+        if (MapCtor && val instanceof MapCtor) {
+          var m = new MapCtor();
+          seen.set(val, m);
+          val.forEach(function (v, k) {
+            m.set(cloneDeep(k, seen), cloneDeep(v, seen));
+          });
+          return m;
+        }
+        if (SetCtor && val instanceof SetCtor) {
+          var s = new SetCtor();
+          seen.set(val, s);
+          val.forEach(function (v) {
+            s.add(cloneDeep(v, seen));
+          });
+          return s;
+        }
+        if (g.ArrayBuffer && val instanceof g.ArrayBuffer) return val.slice(0);
+        if (g.ArrayBuffer && g.ArrayBuffer.isView && g.ArrayBuffer.isView(val)) {
+          return new val.constructor(val.buffer.slice(val.byteOffset, val.byteOffset + val.byteLength));
+        }
+        var out = Arr.isArray(val) ? [] : {};
+        seen.set(val, out);
+        var keys = Obj.keys(val);
+        for (var i = 0; i < keys.length; i++) {
+          var k = keys[i];
+          out[k] = cloneDeep(val[k], seen);
+        }
+        return out;
+      };
+      defineMethod(g, 'structuredClone', function structuredClone(val) {
+        return cloneDeep(val, MapCtor ? new MapCtor() : { has: function () { return false; }, set: function () {} });
+      });
+      applied.push('structuredClone');
+    }
+
+    // 12. crypto.randomUUID (missing in 15.0-15.3 or non-secure HTTP contexts!)
+    if (g.crypto && typeof g.crypto.randomUUID !== 'function') {
+      try {
+        defineMethod(g.crypto, 'randomUUID', function randomUUID() {
+          var bytes = new g.Uint8Array(16);
+          if (typeof g.crypto.getRandomValues === 'function') {
+            g.crypto.getRandomValues(bytes);
+          } else {
+            for (var i = 0; i < 16; i++) bytes[i] = g.Math.floor(g.Math.random() * 256);
+          }
+          bytes[6] = (bytes[6] & 0x0f) | 0x40;
+          bytes[8] = (bytes[8] & 0x3f) | 0x80;
+          var hex = [];
+          for (var j = 0; j < 16; j++) hex.push((bytes[j] + 0x100).toString(16).slice(1));
+          return (
+            hex[0] + hex[1] + hex[2] + hex[3] + '-' +
+            hex[4] + hex[5] + '-' +
+            hex[6] + hex[7] + '-' +
+            hex[8] + hex[9] + '-' +
+            hex[10] + hex[11] + hex[12] + hex[13] + hex[14] + hex[15]
+          );
+        });
+        applied.push('crypto.randomUUID');
+      } catch (_) {}
+    }
+
+    // 13. requestIdleCallback & cancelIdleCallback (missing in Safari iOS 15.7!)
+    if (typeof g.requestIdleCallback !== 'function') {
+      defineMethod(g, 'requestIdleCallback', function requestIdleCallback(cb, opts) {
+        var start = g.Date.now();
+        var timeout = opts && typeof opts.timeout === 'number' ? g.Math.min(opts.timeout, 50) : 1;
+        return g.setTimeout(function () {
+          cb({
+            didTimeout: false,
+            timeRemaining: function () {
+              return g.Math.max(0, 50 - (g.Date.now() - start));
+            }
+          });
+        }, timeout);
+      });
+      defineMethod(g, 'cancelIdleCallback', function cancelIdleCallback(id) {
+        g.clearTimeout(id);
+      });
+      applied.push('requestIdleCallback');
+    }
+
+    // 14. BroadcastChannel fallback (missing in 15.0-15.3)
+    if (typeof g.BroadcastChannel !== 'function') {
+      var channels = {};
+      var BC = function BroadcastChannel(name) {
+        this.name = Str(name);
+        this.onmessage = null;
+        this._closed = false;
+        this._listeners = [];
+        if (!channels[this.name]) channels[this.name] = [];
+        channels[this.name].push(this);
+      };
+      BC.prototype.postMessage = function (msg) {
+        if (this._closed) throw new g.Error('BroadcastChannel is closed');
+        var self = this;
+        var peers = (channels[this.name] || []).slice();
+        g.setTimeout(function () {
+          for (var i = 0; i < peers.length; i++) {
+            var peer = peers[i];
+            if (peer !== self && !peer._closed) {
+              var evt = { data: msg, type: 'message', target: peer };
+              if (typeof peer.onmessage === 'function') peer.onmessage(evt);
+              for (var j = 0; j < peer._listeners.length; j++) peer._listeners[j](evt);
+            }
+          }
+        }, 0);
+      };
+      BC.prototype.addEventListener = function (type, fn) {
+        if (type === 'message' && typeof fn === 'function') this._listeners.push(fn);
+      };
+      BC.prototype.removeEventListener = function (type, fn) {
+        if (type === 'message') {
+          this._listeners = this._listeners.filter(function (l) { return l !== fn; });
+        }
+      };
+      BC.prototype.close = function () {
+        this._closed = true;
+        if (channels[this.name]) {
+          var self = this;
+          channels[this.name] = channels[this.name].filter(function (c) { return c !== self; });
+        }
+      };
+      defineMethod(g, 'BroadcastChannel', BC);
+      applied.push('BroadcastChannel');
+    }
+  }
+
+  /**
+   * Transform unsupported modern CSS syntax for older iOS 15 WebKit:
+   * - Unwraps `@container (...) { ... }` into `@media (...) { ... }` when container queries aren't supported (all iOS 15 including 15.7)
+   * - Unwraps `@layer name { ... }` when cascade layers aren't supported (iOS 15.0 - 15.3)
+   * - Adds `vh` fallback for `100dvh`/`svh`/`lvh` when dynamic viewport units aren't supported (iOS 15.0 - 15.3)
+   */
+  function transformCssForLegacyWebKit(cssText, caps) {
+    if (typeof cssText !== 'string' || !cssText) return cssText;
+    var out = cssText;
+
+    // Container queries fallback (missing on iOS 15.7!)
+    if (!caps.supportsContainerQueries && out.indexOf('@container') !== -1) {
+      // Convert `@container optionalName (min-width: 400px)` -> `@media (min-width: 400px)`
+      out = out.replace(/@container\s+(?:[a-zA-Z0-9_-]+\s+)?(\([^{]+\))\s*\{/g, '@media $1 {');
+      // Replace container query units `cqw`/`cqi` with `vw` fallback
+      out = out.replace(/(\d+(?:\.\d+)?)(?:cqw|cqi)\b/g, '$1vw');
+      out = out.replace(/(\d+(?:\.\d+)?)(?:cqh|cqb)\b/g, '$1vh');
+    }
+
+    // Cascade layers fallback (only needed on iOS 15.0-15.3; skipped automatically on 15.7)
+    if (!caps.supportsCascadeLayers && out.indexOf('@layer') !== -1) {
+      // Remove `@layer a, b, c;` order declarations
+      out = out.replace(/@layer\s+[^{;]+;/g, '');
+      // Unwrap `@layer name { ... }` by replacing `@layer name {` with `@media all {` (keeps balanced braces!)
+      out = out.replace(/@layer(?:\s+[a-zA-Z0-9_.-]+)?\s*\{/g, '@media all {');
+    }
+
+    // Dynamic viewport unit fallback (only needed on iOS 15.0-15.3; skipped on 15.7)
+    if (!caps.supportsDvh && /\d+(?:\.\d+)?[dsl]vh\b/.test(out)) {
+      out = out.replace(/(\d+(?:\.\d+)?)[dsl]vh\b/g, 'calc(var(--slf-dvh, 1vh) * $1)');
+    }
+
+    return out;
+  }
+
+  function detectCssCapabilities(g) {
+    var cssSupports = g.CSS && typeof g.CSS.supports === 'function' ? g.CSS.supports.bind(g.CSS) : null;
+    if (!cssSupports) {
+      return {
+        supportsContainerQueries: false,
+        supportsCascadeLayers: true,
+        supportsDvh: true
+      };
+    }
+    var supportsContainerQueries = false;
+    var supportsDvh = false;
+    var supportsCascadeLayers = false;
+    try {
+      supportsContainerQueries = cssSupports('container-type', 'inline-size');
+    } catch (_) {}
+    try {
+      supportsDvh = cssSupports('height', '100dvh');
+    } catch (_) {}
+    try {
+      // `:has()` and `@layer` both landed in Safari 15.4 alongside `100dvh`
+      supportsCascadeLayers = supportsDvh || cssSupports('selector(:has(*))');
+    } catch (_) {
+      supportsCascadeLayers = supportsDvh;
+    }
+    return {
+      supportsContainerQueries: supportsContainerQueries,
+      supportsCascadeLayers: supportsCascadeLayers,
+      supportsDvh: supportsDvh
+    };
+  }
+
+  function installCssAndViewportFixes(g, options, applied) {
+    var doc = g.document;
+    if (!doc) return;
+
+    var caps = detectCssCapabilities(g);
+
+    // 1. Live `--slf-dvh` variable & keyboard focus/blur scroll restoration (WebKit Bug 238047 on iOS 15.7)
+    if (options.fixViewportAndKeyboard !== false) {
+      var updateViewportVar = function () {
+        try {
+          var h = (g.visualViewport ? g.visualViewport.height : g.innerHeight) || 0;
+          if (h > 0 && doc.documentElement && doc.documentElement.style) {
+            doc.documentElement.style.setProperty('--slf-dvh', (h * 0.01).toFixed(4) + 'px');
+          }
+        } catch (_) {}
+      };
+      updateViewportVar();
+      if (g.visualViewport && typeof g.visualViewport.addEventListener === 'function') {
+        g.visualViewport.addEventListener('resize', updateViewportVar, { passive: true });
+      } else if (typeof g.addEventListener === 'function') {
+        g.addEventListener('resize', updateViewportVar, { passive: true });
+      }
+
+      // Fix stuck fixed-header / displaced viewport when dismissing iOS 15 soft keyboard
+      var preFocusScrollY = null;
+      var preFocusScrollX = null;
+      doc.addEventListener(
+        'focusin',
+        function (e) {
+          var t = e && e.target;
+          if (!t) return;
+          var tag = (t.tagName || '').toUpperCase();
+          if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || t.isContentEditable) {
+            preFocusScrollY = g.scrollY || g.pageYOffset || 0;
+            preFocusScrollX = g.scrollX || g.pageXOffset || 0;
+          }
+        },
+        true
+      );
+
+      doc.addEventListener(
+        'focusout',
+        function (e) {
+          var t = e && e.target;
+          if (!t) return;
+          var tag = (t.tagName || '').toUpperCase();
+          if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || t.isContentEditable) {
+            g.setTimeout(function () {
+              var active = doc.activeElement;
+              var activeTag = active && active.tagName ? active.tagName.toUpperCase() : '';
+              if (
+                activeTag === 'INPUT' ||
+                activeTag === 'TEXTAREA' ||
+                activeTag === 'SELECT' ||
+                (active && active.isContentEditable)
+              ) {
+                return;
+              }
+              // Nudge scroll by 0px to force iOS 15 WebKit compositor to resync fixed layers
+              var curX = g.scrollX || g.pageXOffset || 0;
+              var curY = g.scrollY || g.pageYOffset || 0;
+              var maxScrollY = g.Math.max(
+                0,
+                (doc.documentElement ? doc.documentElement.scrollHeight : 0) - (g.innerHeight || 0)
+              );
+              if (curY > maxScrollY && preFocusScrollY !== null) {
+                g.scrollTo(preFocusScrollX || 0, g.Math.min(preFocusScrollY, maxScrollY));
+              } else {
+                g.scrollTo(curX, curY);
+              }
+            }, 90);
+          }
+        },
+        true
+      );
+      applied.push('KeyboardScrollFix');
+    }
+
+    // 2. Patch inline `<style>` tags when container queries or legacy CSS features need downgrading
+    if (options.fixCss !== false && (!caps.supportsContainerQueries || !caps.supportsCascadeLayers || !caps.supportsDvh)) {
+      var patchStyleNode = function (node) {
+        if (!node || node.tagName !== 'STYLE' || node.__slfPatched) return;
+        node.__slfPatched = true;
+        var raw = node.textContent;
+        if (!raw) return;
+        var next = transformCssForLegacyWebKit(raw, caps);
+        if (next !== raw) {
+          node.textContent = next;
+        }
+      };
+
+      var scanStyles = function () {
+        if (!doc.querySelectorAll) return;
+        var styles = doc.querySelectorAll('style');
+        for (var i = 0; i < styles.length; i++) patchStyleNode(styles[i]);
+      };
+
+      if (doc.readyState === 'loading') {
+        doc.addEventListener('DOMContentLoaded', scanStyles, { once: true });
+      } else {
+        scanStyles();
+      }
+
+      if (typeof g.MutationObserver === 'function' && doc.documentElement) {
+        var obs = new g.MutationObserver(function (mutations) {
+          for (var i = 0; i < mutations.length; i++) {
+            var added = mutations[i].addedNodes;
+            for (var j = 0; j < added.length; j++) {
+              var n = added[j];
+              if (!n || n.nodeType !== 1) continue;
+              if (n.tagName === 'STYLE') patchStyleNode(n);
+              else if (n.querySelectorAll) {
+                var inner = n.querySelectorAll('style');
+                for (var k = 0; k < inner.length; k++) patchStyleNode(inner[k]);
+              }
+            }
+          }
+        });
+        obs.observe(doc.documentElement, { childList: true, subtree: true });
+      }
+      applied.push('CSSContainerFallback');
+    }
+  }
+
+  function installUserAgentSpoof(g, customUa, applied) {
+    if (!g.navigator) return;
+    var targetUa = customUa || MODERN_IOS_UA;
+    var targetAppVersion = targetUa.replace(/^Mozilla\//, '');
+    try {
+      Object.defineProperty(g.navigator, 'userAgent', {
+        get: function () {
+          return targetUa;
+        },
+        configurable: true
+      });
+      Object.defineProperty(g.navigator, 'appVersion', {
+        get: function () {
+          return targetAppVersion;
+        },
+        configurable: true
+      });
+      applied.push('UserAgentSpoof(17.6)');
+    } catch (_) {}
+  }
+
+  function installDiagnosticsBridge(g, report) {
+    var emitToContentScript = function () {
+      try {
+        if (g.document && typeof g.CustomEvent === 'function') {
+          g.document.dispatchEvent(
+            new g.CustomEvent('__SafariLegacyFixReport__', {
+              detail: JSON.stringify(report)
+            })
+          );
+        }
+      } catch (_) {}
+    };
+
+    if (typeof g.addEventListener === 'function') {
+      g.addEventListener(
+        'error',
+        function (evt) {
+          var msg = String((evt && evt.message) || '');
+          var file = String((evt && evt.filename) || '');
+          var isRegexSyntax =
+            msg.indexOf('Invalid regular expression') !== -1 ||
+            msg.indexOf('SyntaxError') !== -1;
+          report.errors.push({
+            type: isRegexSyntax ? 'Syntax/RegExp' : 'RuntimeError',
+            message: msg.slice(0, 240),
+            source: file.slice(0, 180),
+            line: (evt && evt.lineno) || 0
+          });
+          if (report.errors.length > 15) report.errors.shift();
+          emitToContentScript();
+        },
+        true
+      );
+
+      g.addEventListener('unhandledrejection', function (evt) {
+        var reason = evt && evt.reason;
+        var msg = reason && reason.message ? String(reason.message) : String(reason || 'Unhandled Promise rejection');
+        report.errors.push({
+          type: 'PromiseRejection',
+          message: msg.slice(0, 240),
+          source: '',
+          line: 0
+        });
+        if (report.errors.length > 15) report.errors.shift();
+        emitToContentScript();
+      });
+    }
+
+    if (g.document && typeof g.document.addEventListener === 'function') {
+      g.document.addEventListener('__SafariLegacyFixPing__', emitToContentScript);
+    }
+    emitToContentScript();
+  }
+
+  function installLegacyFixes(globalObj, options) {
+    var g = globalObj || (typeof window !== 'undefined' ? window : globalThis);
+    var opts = options || {};
+    if (g.__SAFARI_LEGACY_FIX_INSTALLED__) {
+      return g.__SAFARI_LEGACY_FIX_REPORT__;
+    }
+    if (opts.enabled === false) {
+      return { installed: false, applied: [], errors: [] };
+    }
+
+    var applied = [];
+    if (opts.fixJs !== false) {
+      installJsPolyfills(g, applied);
+    }
+    if (opts.spoofUa === true) {
+      installUserAgentSpoof(g, opts.customUa, applied);
+    }
+    installCssAndViewportFixes(g, opts, applied);
+
+    var report = {
+      installed: true,
+      applied: applied,
+      errors: [],
+      timestamp: Date.now()
+    };
+
+    g.__SAFARI_LEGACY_FIX_INSTALLED__ = true;
+    g.__SAFARI_LEGACY_FIX_REPORT__ = report;
+    installDiagnosticsBridge(g, report);
+    return report;
+  }
+
+  return {
+    MODERN_IOS_UA: MODERN_IOS_UA,
+    installLegacyFixes: installLegacyFixes,
+    transformCssForLegacyWebKit: transformCssForLegacyWebKit
+  };
+});
+
+  // --- 2. Shadow DOM Control Sheet & Rescue Pill ---
+/**
+ * In-page Shadow DOM Control Panel & White-Screen Rescue Pill for Userscript mode
+ * - Zero visual footprint during normal browsing
+ * - Summonable anytime via:
+ *   1) 3-finger tap anywhere on the page (iOS Safari gesture friendly)
+ *   2) Visiting any URL with `#slf-panel` hash
+ *   3) Tapping the bottom rescue pill that automatically appears only if an uncaught error occurs on a blank/broken page
+ *   4) Calling `window.__SafariReborn__.openPanel()`
+ */
+(function (root, factory) {
+  if (typeof module === 'object' && module.exports) {
+    module.exports = factory();
+  } else {
+    root.__SafariRebornPanelFactory__ = factory();
+  }
+})(typeof globalThis !== 'undefined' ? globalThis : window, function () {
+  'use strict';
+
+  function initUserscriptUi(g, storageKey, currentConfig, report) {
+    var doc = g.document;
+    if (!doc) return;
+
+    // Only mount UI in top-level window, never inside iframes
+    try {
+      if (g.top !== g.self) return;
+    } catch (_) {
+      return;
+    }
+
+    var hostEl = null;
+    var shadow = null;
+    var panelVisible = false;
+    var pillDismissed = false;
+
+    function saveConfigAndReload(nextCfg) {
+      try {
+        g.localStorage.setItem(storageKey, JSON.stringify(nextCfg));
+      } catch (_) {}
+      g.location.reload();
+    }
+
+    function ensureShadowRoot() {
+      if (shadow) return shadow;
+      hostEl = doc.createElement('div');
+      hostEl.id = '__safari_reborn_ui__';
+      hostEl.style.cssText = 'all:initial;position:fixed;z-index:2147483647;pointer-events:none;inset:0;';
+      shadow = hostEl.attachShadow ? hostEl.attachShadow({ mode: 'open' }) : hostEl;
+
+      var style = doc.createElement('style');
+      style.textContent = [
+        ':host { all: initial; }',
+        '.backdrop { position: fixed; inset: 0; background: rgba(0,0,0,0.42); display: none; align-items: flex-end; justify-content: center; pointer-events: auto; font-family: -apple-system, BlinkMacSystemFont, sans-serif; -webkit-backdrop-filter: blur(4px); backdrop-filter: blur(4px); }',
+        '.backdrop.open { display: flex; }',
+        '.sheet { width: 100%; max-width: 460px; background: #f2f2f7; color: #1c1c1e; border-radius: 18px 18px 0 0; padding: 16px 16px calc(20px + env(safe-area-inset-bottom, 0px)); box-shadow: 0 -6px 28px rgba(0,0,0,0.22); max-height: 82vh; overflow-y: auto; }',
+        '@media (prefers-color-scheme: dark) { .sheet { background: #1c1c1e; color: #f2f2f7; } .card { background: #2c2c2e !important; } .sub { color: #98989d !important; } }',
+        '.hdr { display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px; }',
+        '.title { font-size: 17px; font-weight: 700; }',
+        '.sub { font-size: 12px; color: #6e6e73; margin-top: 2px; }',
+        '.close-btn { border: none; background: rgba(120,120,128,0.18); color: inherit; border-radius: 999px; padding: 5px 12px; font-size: 13px; font-weight: 600; }',
+        '.card { background: #ffffff; border-radius: 12px; padding: 10px 12px; margin-bottom: 10px; }',
+        '.row { display: flex; justify-content: space-between; align-items: center; padding: 6px 0; gap: 10px; }',
+        '.row + .row { border-top: 1px solid rgba(120,120,128,0.18); }',
+        '.lbl { font-size: 14px; font-weight: 500; }',
+        '.desc { font-size: 11px; color: #6e6e73; margin-top: 2px; }',
+        'input[type="checkbox"] { width: 20px; height: 20px; accent-color: #34c759; }',
+        '.chips { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 6px; }',
+        '.chip { font-size: 11px; padding: 3px 7px; border-radius: 6px; background: rgba(0,122,255,0.14); color: #0a84ff; font-family: ui-monospace, Menlo, monospace; }',
+        '.err { margin-top: 8px; padding: 8px; border-radius: 8px; background: rgba(255,59,48,0.14); color: #ff453a; font-size: 11px; font-family: ui-monospace, Menlo, monospace; white-space: pre-wrap; word-break: break-all; }',
+        '.save-btn { width: 100%; border: none; border-radius: 11px; padding: 12px; background: #007aff; color: #fff; font-size: 15px; font-weight: 600; margin-top: 4px; }',
+        '.pill { position: fixed; left: 50%; bottom: calc(14px + env(safe-area-inset-bottom, 0px)); transform: translateX(-50%); background: rgba(28,28,30,0.92); color: #fff; padding: 8px 14px; border-radius: 999px; font-size: 12px; font-weight: 500; font-family: -apple-system, sans-serif; box-shadow: 0 4px 16px rgba(0,0,0,0.28); pointer-events: auto; display: none; align-items: center; gap: 8px; white-space: nowrap; max-width: 92vw; }',
+        '.pill.show { display: inline-flex; }',
+        '.pill-x { opacity: 0.7; padding-left: 4px; font-size: 14px; }'
+      ].join('\n');
+      shadow.appendChild(style);
+
+      var mountTarget = doc.body || doc.documentElement;
+      if (mountTarget) mountTarget.appendChild(hostEl);
+      return shadow;
+    }
+
+    function renderSheet() {
+      var root = ensureShadowRoot();
+      var old = root.querySelector('.backdrop');
+      if (old) old.remove();
+
+      var backdrop = doc.createElement('div');
+      backdrop.className = 'backdrop' + (panelVisible ? ' open' : '');
+
+      var appliedList = (report && report.applied) || [];
+      var errorsList = (report && report.errors) || [];
+
+      var chipsHtml = appliedList.length
+        ? appliedList.map(function (n) { return '<span class="chip">' + n.replace(/[<>&]/g, '') + '</span>'; }).join('')
+        : '<span class="sub">当前页面无需额外补丁或已停用</span>';
+
+      var errHtml = errorsList.length
+        ? '<div class="err">' +
+          errorsList.map(function (e) { return '[' + e.type + '] ' + e.message; }).join('\n').replace(/[<>&]/g, '') +
+          '</div>'
+        : '';
+
+      backdrop.innerHTML =
+        '<div class="sheet">' +
+          '<div class="hdr">' +
+            '<div>' +
+              '<div class="title">SafariReborn 内核修复</div>' +
+              '<div class="sub">' + (g.location.hostname || '本地页面') + ' · 三指轻点屏幕可随时呼出</div>' +
+            '</div>' +
+            '<button class="close-btn" id="slfClose">关闭</button>' +
+          '</div>' +
+          '<div class="card">' +
+            '<div class="row">' +
+              '<div><div class="lbl">在此网站启用内核修复</div><div class="desc">如遇个别老站兼容冲突可单独关闭</div></div>' +
+              '<input type="checkbox" id="slfEn" ' + (currentConfig.enabled !== false ? 'checked' : '') + ' />' +
+            '</div>' +
+            '<div class="row">' +
+              '<div><div class="lbl">伪装 iOS 17.6 Safari 版本号</div><div class="desc">绕过网站“浏览器版本过低”拦截弹窗</div></div>' +
+              '<input type="checkbox" id="slfUa" ' + (currentConfig.spoofUa === true ? 'checked' : '') + ' />' +
+            '</div>' +
+            '<div class="row">' +
+              '<div><div class="lbl">CSS @container 降级与软键盘错位修复</div><div class="desc">修复响应式卡片丢失与收起键盘后页面悬空</div></div>' +
+              '<input type="checkbox" id="slfCss" ' + (currentConfig.fixCss !== false ? 'checked' : '') + ' />' +
+            '</div>' +
+          '</div>' +
+          '<div class="card">' +
+            '<div class="lbl">本页已生效补丁 (' + appliedList.length + ' 项)</div>' +
+            '<div class="chips">' + chipsHtml + '</div>' +
+            errHtml +
+          '</div>' +
+          '<button class="save-btn" id="slfSave">保存设置并刷新网页</button>' +
+        '</div>';
+
+      backdrop.addEventListener('click', function (e) {
+        if (e.target === backdrop) {
+          panelVisible = false;
+          backdrop.classList.remove('open');
+        }
+      });
+
+      root.appendChild(backdrop);
+
+      root.getElementById('slfClose').addEventListener('click', function () {
+        panelVisible = false;
+        backdrop.classList.remove('open');
+      });
+
+      root.getElementById('slfSave').addEventListener('click', function () {
+        var en = root.getElementById('slfEn').checked;
+        var ua = root.getElementById('slfUa').checked;
+        var css = root.getElementById('slfCss').checked;
+        saveConfigAndReload({
+          enabled: en,
+          fixJs: true,
+          fixCss: css,
+          fixViewportAndKeyboard: css,
+          spoofUa: ua
+        });
+      });
+    }
+
+    function openPanel() {
+      panelVisible = true;
+      renderSheet();
+    }
+
+    function showErrorRescuePill() {
+      if (pillDismissed || panelVisible) return;
+      // Only show rescue pill if page looks broken/blank or hit a Syntax/RegExp error
+      var errs = (report && report.errors) || [];
+      if (!errs.length) return;
+      var hasSyntaxErr = errs.some(function (e) { return e.type === 'Syntax/RegExp'; });
+      var bodyTextLen = doc.body && doc.body.innerText ? doc.body.innerText.trim().length : 0;
+      if (!hasSyntaxErr && bodyTextLen > 120) return;
+
+      var root = ensureShadowRoot();
+      var pill = root.querySelector('.pill');
+      if (!pill) {
+        pill = doc.createElement('div');
+        pill.className = 'pill';
+        pill.innerHTML =
+          '<span id="slfPillMsg">⚠️ 捕获到网页崩溃报错 · 点击诊断/改UA</span>' +
+          '<span class="pill-x" id="slfPillX">✕</span>';
+        root.appendChild(pill);
+        root.getElementById('slfPillMsg').addEventListener('click', function () {
+          pill.classList.remove('show');
+          openPanel();
+        });
+        root.getElementById('slfPillX').addEventListener('click', function (e) {
+          e.stopPropagation();
+          pillDismissed = true;
+          pill.classList.remove('show');
+        });
+      }
+      pill.classList.add('show');
+    }
+
+    // Gesture 1: 3-finger tap anywhere on iOS Safari summons the SafariReborn control sheet
+    g.addEventListener(
+      'touchstart',
+      function (e) {
+        if (e && e.touches && e.touches.length === 3) {
+          openPanel();
+        }
+      },
+      { passive: true }
+    );
+
+    // Gesture 2: `#slf-panel` URL hash trigger
+    function checkHashTrigger() {
+      if (g.location.hash === '#slf-panel') {
+        openPanel();
+      }
+    }
+    g.addEventListener('hashchange', checkHashTrigger);
+    if (doc.readyState === 'loading') {
+      doc.addEventListener('DOMContentLoaded', checkHashTrigger, { once: true });
+    } else {
+      checkHashTrigger();
+    }
+
+    // Watch for white-screen errors
+    doc.addEventListener('__SafariLegacyFixReport__', function () {
+      g.setTimeout(showErrorRescuePill, 400);
+    });
+
+    // Expose programmatic API for verification page & console
+    g.__SafariReborn__ = {
+      version: '1.1.0',
+      report: report,
+      config: currentConfig,
+      openPanel: openPanel
+    };
+  }
+
+  return { initUserscriptUi: initUserscriptUi };
+});
+
+  var factory = pageGlobal.__SafariLegacyFixFactory__;
+  var report = factory
+    ? factory.installLegacyFixes(pageGlobal, siteCfg)
+    : { installed: false, applied: [], errors: [] };
+
+  // Dual-world insurance: if the Userscript manager ran us in an isolated content-script world
+  // (e.g. Stay default mode or strict-CSP auto fallback), also inject synchronously into page MAIN world!
+  try {
+    var isIsolatedWorld =
+      typeof chrome !== 'undefined' && chrome.runtime && typeof chrome.runtime.getURL === 'function' ||
+      typeof browser !== 'undefined' && browser.runtime && typeof browser.runtime.getURL === 'function';
+    if (isIsolatedWorld && siteCfg.enabled && document.documentElement) {
+      var bridge = document.createElement('script');
+      bridge.textContent =
+        'if(!window.__SAFARI_LEGACY_FIX_INSTALLED__){window.__SAFARI_LEGACY_FIX_CONFIG__=' +
+        JSON.stringify(siteCfg) +
+        ';' +
+        "/**\n * SafariLegacyFix - Main World Polyfill & CSS/Viewport Engine\n * Target: iOS 15.0 - 15.8 (Specially tuned for iOS 15.7 / Safari 15.6 / WebKit 613)\n *\n * This module exports `installLegacyFixes(globalObj, options)` so it can both:\n * 1. Run synchronously at `document_start` inside the page's MAIN world\n * 2. Be thoroughly unit-tested inside a simulated iOS 15.7 / 15.0 VM context in Node.js\n */\n(function (root, factory) {\n  if (typeof module === 'object' && module.exports) {\n    module.exports = factory();\n  } else {\n    var api = factory();\n    root.__SafariLegacyFixFactory__ = api;\n    if (root.__SAFARI_LEGACY_FIX_AUTO_RUN__ !== false) {\n      api.installLegacyFixes(root, root.__SAFARI_LEGACY_FIX_CONFIG__ || {});\n    }\n  }\n})(typeof globalThis !== 'undefined' ? globalThis : typeof window !== 'undefined' ? window : this, function () {\n  'use strict';\n\n  var MODERN_IOS_UA =\n    'Mozilla/5.0 (iPhone; CPU iPhone OS 17_6 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.6 Mobile/15E148 Safari/604.1';\n\n  function defineMethod(target, name, fn) {\n    if (!target || target[name] !== undefined) return false;\n    try {\n      Object.defineProperty(target, name, {\n        value: fn,\n        writable: true,\n        configurable: true,\n        enumerable: false\n      });\n      return true;\n    } catch (_) {\n      return false;\n    }\n  }\n\n  function installJsPolyfills(g, applied) {\n    var Obj = g.Object;\n    var Arr = g.Array;\n    var Str = g.String;\n    var Prom = g.Promise;\n    var SetCtor = g.Set;\n    var MapCtor = g.Map;\n    var RegExpCtor = g.RegExp;\n\n    // 1. Object.hasOwn (missing in iOS 15.0-15.3, native in 15.7)\n    if (defineMethod(Obj, 'hasOwn', function hasOwn(obj, prop) {\n      if (obj == null) throw new g.TypeError('Cannot convert undefined or null to object');\n      return Obj.prototype.hasOwnProperty.call(Obj(obj), prop);\n    })) {\n      applied.push('Object.hasOwn');\n    }\n\n    // 2. Object.groupBy & Map.groupBy (missing across ALL iOS 15 including 15.7; added in 17.4)\n    if (defineMethod(Obj, 'groupBy', function groupBy(items, callbackFn) {\n      if (items == null) throw new g.TypeError('Object.groupBy called on null or undefined');\n      if (typeof callbackFn !== 'function') throw new g.TypeError('callbackFn must be a function');\n      var result = Obj.create(null);\n      var k = 0;\n      for (var item of items) {\n        var key = callbackFn(item, k++);\n        var propKey = typeof key === 'symbol' ? key : Str(key);\n        if (!Obj.prototype.hasOwnProperty.call(result, propKey)) {\n          result[propKey] = [item];\n        } else {\n          result[propKey].push(item);\n        }\n      }\n      return result;\n    })) {\n      applied.push('Object.groupBy');\n    }\n\n    if (MapCtor && defineMethod(MapCtor, 'groupBy', function groupBy(items, callbackFn) {\n      if (items == null) throw new g.TypeError('Map.groupBy called on null or undefined');\n      if (typeof callbackFn !== 'function') throw new g.TypeError('callbackFn must be a function');\n      var map = new MapCtor();\n      var k = 0;\n      for (var item of items) {\n        var key = callbackFn(item, k++);\n        var bucket = map.get(key);\n        if (!bucket) {\n          map.set(key, [item]);\n        } else {\n          bucket.push(item);\n        }\n      }\n      return map;\n    })) {\n      applied.push('Map.groupBy');\n    }\n\n    // 3. Array / String / TypedArray .at(), .findLast(), .findLastIndex() (15.0-15.3 fallback)\n    function atImpl(n) {\n      var O = Obj(this);\n      var len = O.length >>> 0;\n      var relativeIndex = g.Math.trunc(Number(n) || 0);\n      var k = relativeIndex >= 0 ? relativeIndex : len + relativeIndex;\n      if (k < 0 || k >= len) return undefined;\n      return O[k];\n    }\n\n    if (defineMethod(Arr.prototype, 'at', atImpl)) applied.push('Array.prototype.at');\n    if (defineMethod(Str.prototype, 'at', atImpl)) applied.push('String.prototype.at');\n\n    function findLastImpl(predicate, thisArg) {\n      if (this == null) throw new g.TypeError('this is null or not defined');\n      if (typeof predicate !== 'function') throw new g.TypeError('predicate must be a function');\n      var O = Obj(this);\n      var len = O.length >>> 0;\n      for (var k = len - 1; k >= 0; k--) {\n        var val = O[k];\n        if (predicate.call(thisArg, val, k, O)) return val;\n      }\n      return undefined;\n    }\n\n    function findLastIndexImpl(predicate, thisArg) {\n      if (this == null) throw new g.TypeError('this is null or not defined');\n      if (typeof predicate !== 'function') throw new g.TypeError('predicate must be a function');\n      var O = Obj(this);\n      var len = O.length >>> 0;\n      for (var k = len - 1; k >= 0; k--) {\n        if (predicate.call(thisArg, O[k], k, O)) return k;\n      }\n      return -1;\n    }\n\n    if (defineMethod(Arr.prototype, 'findLast', findLastImpl)) applied.push('Array.prototype.findLast');\n    if (defineMethod(Arr.prototype, 'findLastIndex', findLastIndexImpl)) applied.push('Array.prototype.findLastIndex');\n\n    // 4. ES2023 Change Array by Copy: toSorted, toReversed, toSpliced, with (CRITICAL for iOS 15.7!)\n    if (defineMethod(Arr.prototype, 'toSorted', function toSorted(compareFn) {\n      if (compareFn !== undefined && typeof compareFn !== 'function') {\n        throw new g.TypeError('Comparefn must be a function');\n      }\n      var O = Obj(this);\n      var len = O.length >>> 0;\n      var copy = new Arr(len);\n      for (var i = 0; i < len; i++) copy[i] = O[i];\n      return compareFn !== undefined ? copy.sort(compareFn) : copy.sort();\n    })) {\n      applied.push('Array.prototype.toSorted');\n    }\n\n    if (defineMethod(Arr.prototype, 'toReversed', function toReversed() {\n      var O = Obj(this);\n      var len = O.length >>> 0;\n      var copy = new Arr(len);\n      for (var i = 0; i < len; i++) copy[i] = O[len - 1 - i];\n      return copy;\n    })) {\n      applied.push('Array.prototype.toReversed');\n    }\n\n    if (defineMethod(Arr.prototype, 'toSpliced', function toSpliced(start, skipCount) {\n      var O = Obj(this);\n      var len = O.length >>> 0;\n      var copy = new Arr(len);\n      for (var i = 0; i < len; i++) copy[i] = O[i];\n      var args = Arr.prototype.slice.call(arguments);\n      Arr.prototype.splice.apply(copy, args);\n      return copy;\n    })) {\n      applied.push('Array.prototype.toSpliced');\n    }\n\n    if (defineMethod(Arr.prototype, 'with', function arrayWith(index, value) {\n      var O = Obj(this);\n      var len = O.length >>> 0;\n      var rel = g.Math.trunc(Number(index) || 0);\n      var actual = rel < 0 ? len + rel : rel;\n      if (actual < 0 || actual >= len) throw new g.RangeError('Invalid index : ' + index);\n      var copy = new Arr(len);\n      for (var i = 0; i < len; i++) copy[i] = i === actual ? value : O[i];\n      return copy;\n    })) {\n      applied.push('Array.prototype.with');\n    }\n\n    // TypedArray immutable methods (iOS 15.7 lacks toSorted/toReversed/with on TypedArray)\n    var TypedArrayProto = g.Uint8Array ? Obj.getPrototypeOf(g.Uint8Array.prototype) : null;\n    if (TypedArrayProto) {\n      defineMethod(TypedArrayProto, 'at', atImpl);\n      defineMethod(TypedArrayProto, 'findLast', findLastImpl);\n      defineMethod(TypedArrayProto, 'findLastIndex', findLastIndexImpl);\n      if (defineMethod(TypedArrayProto, 'toSorted', function toSorted(compareFn) {\n        if (compareFn !== undefined && typeof compareFn !== 'function') {\n          throw new g.TypeError('Comparefn must be a function');\n        }\n        var copy = new this.constructor(this);\n        return compareFn !== undefined ? copy.sort(compareFn) : copy.sort();\n      })) {\n        applied.push('TypedArray.prototype.toSorted');\n      }\n      defineMethod(TypedArrayProto, 'toReversed', function toReversed() {\n        var copy = new this.constructor(this);\n        return copy.reverse();\n      });\n      defineMethod(TypedArrayProto, 'with', function typedWith(index, value) {\n        var len = this.length >>> 0;\n        var rel = g.Math.trunc(Number(index) || 0);\n        var actual = rel < 0 ? len + rel : rel;\n        if (actual < 0 || actual >= len) throw new g.RangeError('Invalid index');\n        var copy = new this.constructor(this);\n        copy[actual] = value;\n        return copy;\n      });\n    }\n\n    // 5. Promise.withResolvers & Promise.try (CRITICAL for PDF.js v4+ & modern AI web apps on iOS 15.7)\n    if (Prom && defineMethod(Prom, 'withResolvers', function withResolvers() {\n      var resolve, reject;\n      var promise = new this(function (res, rej) {\n        resolve = res;\n        reject = rej;\n      });\n      return { promise: promise, resolve: resolve, reject: reject };\n    })) {\n      applied.push('Promise.withResolvers');\n    }\n\n    if (Prom && defineMethod(Prom, 'try', function promiseTry(callbackFn) {\n      if (typeof callbackFn !== 'function') {\n        return Prom.reject(new g.TypeError('Promise.try requires a function'));\n      }\n      var args = Arr.prototype.slice.call(arguments, 1);\n      return new this(function (resolve) {\n        resolve(callbackFn.apply(undefined, args));\n      });\n    })) {\n      applied.push('Promise.try');\n    }\n\n    // 6. URL.canParse & URL.parse (missing on iOS 15.7; added in Safari 17 / 18)\n    if (g.URL) {\n      if (defineMethod(g.URL, 'canParse', function canParse(url, base) {\n        try {\n          if (base !== undefined) {\n            new g.URL(url, base);\n          } else {\n            new g.URL(url);\n          }\n          return true;\n        } catch (_) {\n          return false;\n        }\n      })) {\n        applied.push('URL.canParse');\n      }\n\n      if (defineMethod(g.URL, 'parse', function parse(url, base) {\n        try {\n          return base !== undefined ? new g.URL(url, base) : new g.URL(url);\n        } catch (_) {\n          return null;\n        }\n      })) {\n        applied.push('URL.parse');\n      }\n    }\n\n    // 7. AbortSignal.timeout & AbortSignal.any (missing on iOS 15.7)\n    if (g.AbortSignal && g.AbortController) {\n      if (defineMethod(g.AbortSignal, 'timeout', function timeout(ms) {\n        var controller = new g.AbortController();\n        var err = typeof g.DOMException === 'function'\n          ? new g.DOMException('The operation timed out.', 'TimeoutError')\n          : new g.Error('TimeoutError');\n        g.setTimeout(function () {\n          try {\n            controller.abort(err);\n          } catch (_) {\n            controller.abort();\n          }\n        }, Number(ms) || 0);\n        return controller.signal;\n      })) {\n        applied.push('AbortSignal.timeout');\n      }\n\n      if (defineMethod(g.AbortSignal, 'any', function any(signals) {\n        var controller = new g.AbortController();\n        for (var sig of signals) {\n          if (!sig) continue;\n          if (sig.aborted) {\n            try {\n              controller.abort(sig.reason);\n            } catch (_) {\n              controller.abort();\n            }\n            return controller.signal;\n          }\n          sig.addEventListener(\n            'abort',\n            function onAbort(e) {\n              try {\n                controller.abort(e.target ? e.target.reason : undefined);\n              } catch (_) {\n                controller.abort();\n              }\n            },\n            { once: true, signal: controller.signal }\n          );\n        }\n        return controller.signal;\n      })) {\n        applied.push('AbortSignal.any');\n      }\n    }\n\n    // 8. ES2025 Set Methods (missing on iOS 15.7; added in Safari 17)\n    if (SetCtor && SetCtor.prototype) {\n      var toSetLikeKeys = function (other) {\n        if (other == null) throw new g.TypeError('Set operation requires an object');\n        if (other instanceof SetCtor || typeof other.keys === 'function') {\n          return Arr.from(other.keys());\n        }\n        if (typeof other[g.Symbol.iterator] === 'function') {\n          return Arr.from(other);\n        }\n        throw new g.TypeError('Invalid Set-like object');\n      };\n\n      var hasInOther = function (other, val) {\n        if (typeof other.has === 'function') return Boolean(other.has(val));\n        var list = toSetLikeKeys(other);\n        return list.indexOf(val) !== -1;\n      };\n\n      if (defineMethod(SetCtor.prototype, 'union', function union(other) {\n        var result = new SetCtor(this);\n        for (var item of toSetLikeKeys(other)) result.add(item);\n        return result;\n      })) {\n        applied.push('Set.prototype.union/*');\n      }\n\n      defineMethod(SetCtor.prototype, 'intersection', function intersection(other) {\n        var result = new SetCtor();\n        for (var item of this) {\n          if (hasInOther(other, item)) result.add(item);\n        }\n        return result;\n      });\n\n      defineMethod(SetCtor.prototype, 'difference', function difference(other) {\n        var result = new SetCtor(this);\n        for (var item of toSetLikeKeys(other)) result.delete(item);\n        return result;\n      });\n\n      defineMethod(SetCtor.prototype, 'symmetricDifference', function symmetricDifference(other) {\n        var result = new SetCtor(this);\n        for (var item of toSetLikeKeys(other)) {\n          if (this.has(item)) result.delete(item);\n          else result.add(item);\n        }\n        return result;\n      });\n\n      defineMethod(SetCtor.prototype, 'isSubsetOf', function isSubsetOf(other) {\n        for (var item of this) {\n          if (!hasInOther(other, item)) return false;\n        }\n        return true;\n      });\n\n      defineMethod(SetCtor.prototype, 'isSupersetOf', function isSupersetOf(other) {\n        for (var item of toSetLikeKeys(other)) {\n          if (!this.has(item)) return false;\n        }\n        return true;\n      });\n\n      defineMethod(SetCtor.prototype, 'isDisjointFrom', function isDisjointFrom(other) {\n        for (var item of this) {\n          if (hasInOther(other, item)) return false;\n        }\n        return true;\n      });\n    }\n\n    // 9. Iterator Helpers (missing on iOS 15.7; added in Safari 18.2)\n    try {\n      var IterProto = Obj.getPrototypeOf(Obj.getPrototypeOf([][g.Symbol.iterator]()));\n      if (IterProto && !('toArray' in IterProto)) {\n        defineMethod(IterProto, 'toArray', function toArray() {\n          var res = [];\n          for (var v of this) res.push(v);\n          return res;\n        });\n        defineMethod(IterProto, 'map', function* map(fn) {\n          var i = 0;\n          for (var v of this) yield fn(v, i++);\n        });\n        defineMethod(IterProto, 'filter', function* filter(fn) {\n          var i = 0;\n          for (var v of this) if (fn(v, i++)) yield v;\n        });\n        defineMethod(IterProto, 'take', function* take(limit) {\n          var max = g.Math.max(0, g.Math.trunc(Number(limit) || 0));\n          var i = 0;\n          if (max === 0) return;\n          for (var v of this) {\n            yield v;\n            if (++i >= max) break;\n          }\n        });\n        defineMethod(IterProto, 'drop', function* drop(limit) {\n          var skip = g.Math.max(0, g.Math.trunc(Number(limit) || 0));\n          var i = 0;\n          for (var v of this) {\n            if (i++ >= skip) yield v;\n          }\n        });\n        defineMethod(IterProto, 'flatMap', function* flatMap(fn) {\n          var i = 0;\n          for (var v of this) yield* fn(v, i++);\n        });\n        defineMethod(IterProto, 'forEach', function forEach(fn) {\n          var i = 0;\n          for (var v of this) fn(v, i++);\n        });\n        defineMethod(IterProto, 'some', function some(fn) {\n          var i = 0;\n          for (var v of this) if (fn(v, i++)) return true;\n          return false;\n        });\n        defineMethod(IterProto, 'every', function every(fn) {\n          var i = 0;\n          for (var v of this) if (!fn(v, i++)) return false;\n          return true;\n        });\n        defineMethod(IterProto, 'find', function find(fn) {\n          var i = 0;\n          for (var v of this) if (fn(v, i++)) return v;\n          return undefined;\n        });\n        defineMethod(IterProto, 'reduce', function reduce(fn, initial) {\n          var hasInit = arguments.length >= 2;\n          var acc = initial;\n          var i = 0;\n          for (var v of this) {\n            if (!hasInit) {\n              acc = v;\n              hasInit = true;\n            } else {\n              acc = fn(acc, v, i);\n            }\n            i++;\n          }\n          if (!hasInit) throw new g.TypeError('Reduce of empty iterator with no initial value');\n          return acc;\n        });\n        if (!g.Iterator) {\n          var IteratorCtor = function Iterator() {};\n          IteratorCtor.prototype = IterProto;\n          IteratorCtor.from = function from(obj) {\n            if (obj == null) throw new g.TypeError('Iterator.from requires an object');\n            if (typeof obj[g.Symbol.iterator] === 'function') return obj[g.Symbol.iterator]();\n            if (typeof obj.next === 'function') {\n              var wrap = (function* () {\n                while (true) {\n                  var step = obj.next();\n                  if (step.done) return;\n                  yield step.value;\n                }\n              })();\n              return wrap;\n            }\n            throw new g.TypeError('Object is not iterable');\n          };\n          g.Iterator = IteratorCtor;\n        }\n        applied.push('Iterator.helpers');\n      }\n    } catch (_) {}\n\n    // 10. RegExp.escape (ES2025)\n    if (RegExpCtor && defineMethod(RegExpCtor, 'escape', function escape(str) {\n      if (typeof str !== 'string') throw new g.TypeError('RegExp.escape requires a string');\n      return str.replace(/[\\\\^$.*+?()[\\]{}|/\\-]/g, '\\\\$&');\n    })) {\n      applied.push('RegExp.escape');\n    }\n\n    // 11. structuredClone (missing in 15.0-15.3, native in 15.7)\n    if (typeof g.structuredClone !== 'function') {\n      var cloneDeep = function (val, seen) {\n        if (val === null || typeof val !== 'object') return val;\n        if (seen.has(val)) return seen.get(val);\n        if (val instanceof g.Date) return new g.Date(val.getTime());\n        if (val instanceof RegExpCtor) return new RegExpCtor(val.source, val.flags);\n        if (MapCtor && val instanceof MapCtor) {\n          var m = new MapCtor();\n          seen.set(val, m);\n          val.forEach(function (v, k) {\n            m.set(cloneDeep(k, seen), cloneDeep(v, seen));\n          });\n          return m;\n        }\n        if (SetCtor && val instanceof SetCtor) {\n          var s = new SetCtor();\n          seen.set(val, s);\n          val.forEach(function (v) {\n            s.add(cloneDeep(v, seen));\n          });\n          return s;\n        }\n        if (g.ArrayBuffer && val instanceof g.ArrayBuffer) return val.slice(0);\n        if (g.ArrayBuffer && g.ArrayBuffer.isView && g.ArrayBuffer.isView(val)) {\n          return new val.constructor(val.buffer.slice(val.byteOffset, val.byteOffset + val.byteLength));\n        }\n        var out = Arr.isArray(val) ? [] : {};\n        seen.set(val, out);\n        var keys = Obj.keys(val);\n        for (var i = 0; i < keys.length; i++) {\n          var k = keys[i];\n          out[k] = cloneDeep(val[k], seen);\n        }\n        return out;\n      };\n      defineMethod(g, 'structuredClone', function structuredClone(val) {\n        return cloneDeep(val, MapCtor ? new MapCtor() : { has: function () { return false; }, set: function () {} });\n      });\n      applied.push('structuredClone');\n    }\n\n    // 12. crypto.randomUUID (missing in 15.0-15.3 or non-secure HTTP contexts!)\n    if (g.crypto && typeof g.crypto.randomUUID !== 'function') {\n      try {\n        defineMethod(g.crypto, 'randomUUID', function randomUUID() {\n          var bytes = new g.Uint8Array(16);\n          if (typeof g.crypto.getRandomValues === 'function') {\n            g.crypto.getRandomValues(bytes);\n          } else {\n            for (var i = 0; i < 16; i++) bytes[i] = g.Math.floor(g.Math.random() * 256);\n          }\n          bytes[6] = (bytes[6] & 0x0f) | 0x40;\n          bytes[8] = (bytes[8] & 0x3f) | 0x80;\n          var hex = [];\n          for (var j = 0; j < 16; j++) hex.push((bytes[j] + 0x100).toString(16).slice(1));\n          return (\n            hex[0] + hex[1] + hex[2] + hex[3] + '-' +\n            hex[4] + hex[5] + '-' +\n            hex[6] + hex[7] + '-' +\n            hex[8] + hex[9] + '-' +\n            hex[10] + hex[11] + hex[12] + hex[13] + hex[14] + hex[15]\n          );\n        });\n        applied.push('crypto.randomUUID');\n      } catch (_) {}\n    }\n\n    // 13. requestIdleCallback & cancelIdleCallback (missing in Safari iOS 15.7!)\n    if (typeof g.requestIdleCallback !== 'function') {\n      defineMethod(g, 'requestIdleCallback', function requestIdleCallback(cb, opts) {\n        var start = g.Date.now();\n        var timeout = opts && typeof opts.timeout === 'number' ? g.Math.min(opts.timeout, 50) : 1;\n        return g.setTimeout(function () {\n          cb({\n            didTimeout: false,\n            timeRemaining: function () {\n              return g.Math.max(0, 50 - (g.Date.now() - start));\n            }\n          });\n        }, timeout);\n      });\n      defineMethod(g, 'cancelIdleCallback', function cancelIdleCallback(id) {\n        g.clearTimeout(id);\n      });\n      applied.push('requestIdleCallback');\n    }\n\n    // 14. BroadcastChannel fallback (missing in 15.0-15.3)\n    if (typeof g.BroadcastChannel !== 'function') {\n      var channels = {};\n      var BC = function BroadcastChannel(name) {\n        this.name = Str(name);\n        this.onmessage = null;\n        this._closed = false;\n        this._listeners = [];\n        if (!channels[this.name]) channels[this.name] = [];\n        channels[this.name].push(this);\n      };\n      BC.prototype.postMessage = function (msg) {\n        if (this._closed) throw new g.Error('BroadcastChannel is closed');\n        var self = this;\n        var peers = (channels[this.name] || []).slice();\n        g.setTimeout(function () {\n          for (var i = 0; i < peers.length; i++) {\n            var peer = peers[i];\n            if (peer !== self && !peer._closed) {\n              var evt = { data: msg, type: 'message', target: peer };\n              if (typeof peer.onmessage === 'function') peer.onmessage(evt);\n              for (var j = 0; j < peer._listeners.length; j++) peer._listeners[j](evt);\n            }\n          }\n        }, 0);\n      };\n      BC.prototype.addEventListener = function (type, fn) {\n        if (type === 'message' && typeof fn === 'function') this._listeners.push(fn);\n      };\n      BC.prototype.removeEventListener = function (type, fn) {\n        if (type === 'message') {\n          this._listeners = this._listeners.filter(function (l) { return l !== fn; });\n        }\n      };\n      BC.prototype.close = function () {\n        this._closed = true;\n        if (channels[this.name]) {\n          var self = this;\n          channels[this.name] = channels[this.name].filter(function (c) { return c !== self; });\n        }\n      };\n      defineMethod(g, 'BroadcastChannel', BC);\n      applied.push('BroadcastChannel');\n    }\n  }\n\n  /**\n   * Transform unsupported modern CSS syntax for older iOS 15 WebKit:\n   * - Unwraps `@container (...) { ... }` into `@media (...) { ... }` when container queries aren't supported (all iOS 15 including 15.7)\n   * - Unwraps `@layer name { ... }` when cascade layers aren't supported (iOS 15.0 - 15.3)\n   * - Adds `vh` fallback for `100dvh`/`svh`/`lvh` when dynamic viewport units aren't supported (iOS 15.0 - 15.3)\n   */\n  function transformCssForLegacyWebKit(cssText, caps) {\n    if (typeof cssText !== 'string' || !cssText) return cssText;\n    var out = cssText;\n\n    // Container queries fallback (missing on iOS 15.7!)\n    if (!caps.supportsContainerQueries && out.indexOf('@container') !== -1) {\n      // Convert `@container optionalName (min-width: 400px)` -> `@media (min-width: 400px)`\n      out = out.replace(/@container\\s+(?:[a-zA-Z0-9_-]+\\s+)?(\\([^{]+\\))\\s*\\{/g, '@media $1 {');\n      // Replace container query units `cqw`/`cqi` with `vw` fallback\n      out = out.replace(/(\\d+(?:\\.\\d+)?)(?:cqw|cqi)\\b/g, '$1vw');\n      out = out.replace(/(\\d+(?:\\.\\d+)?)(?:cqh|cqb)\\b/g, '$1vh');\n    }\n\n    // Cascade layers fallback (only needed on iOS 15.0-15.3; skipped automatically on 15.7)\n    if (!caps.supportsCascadeLayers && out.indexOf('@layer') !== -1) {\n      // Remove `@layer a, b, c;` order declarations\n      out = out.replace(/@layer\\s+[^{;]+;/g, '');\n      // Unwrap `@layer name { ... }` by replacing `@layer name {` with `@media all {` (keeps balanced braces!)\n      out = out.replace(/@layer(?:\\s+[a-zA-Z0-9_.-]+)?\\s*\\{/g, '@media all {');\n    }\n\n    // Dynamic viewport unit fallback (only needed on iOS 15.0-15.3; skipped on 15.7)\n    if (!caps.supportsDvh && /\\d+(?:\\.\\d+)?[dsl]vh\\b/.test(out)) {\n      out = out.replace(/(\\d+(?:\\.\\d+)?)[dsl]vh\\b/g, 'calc(var(--slf-dvh, 1vh) * $1)');\n    }\n\n    return out;\n  }\n\n  function detectCssCapabilities(g) {\n    var cssSupports = g.CSS && typeof g.CSS.supports === 'function' ? g.CSS.supports.bind(g.CSS) : null;\n    if (!cssSupports) {\n      return {\n        supportsContainerQueries: false,\n        supportsCascadeLayers: true,\n        supportsDvh: true\n      };\n    }\n    var supportsContainerQueries = false;\n    var supportsDvh = false;\n    var supportsCascadeLayers = false;\n    try {\n      supportsContainerQueries = cssSupports('container-type', 'inline-size');\n    } catch (_) {}\n    try {\n      supportsDvh = cssSupports('height', '100dvh');\n    } catch (_) {}\n    try {\n      // `:has()` and `@layer` both landed in Safari 15.4 alongside `100dvh`\n      supportsCascadeLayers = supportsDvh || cssSupports('selector(:has(*))');\n    } catch (_) {\n      supportsCascadeLayers = supportsDvh;\n    }\n    return {\n      supportsContainerQueries: supportsContainerQueries,\n      supportsCascadeLayers: supportsCascadeLayers,\n      supportsDvh: supportsDvh\n    };\n  }\n\n  function installCssAndViewportFixes(g, options, applied) {\n    var doc = g.document;\n    if (!doc) return;\n\n    var caps = detectCssCapabilities(g);\n\n    // 1. Live `--slf-dvh` variable & keyboard focus/blur scroll restoration (WebKit Bug 238047 on iOS 15.7)\n    if (options.fixViewportAndKeyboard !== false) {\n      var updateViewportVar = function () {\n        try {\n          var h = (g.visualViewport ? g.visualViewport.height : g.innerHeight) || 0;\n          if (h > 0 && doc.documentElement && doc.documentElement.style) {\n            doc.documentElement.style.setProperty('--slf-dvh', (h * 0.01).toFixed(4) + 'px');\n          }\n        } catch (_) {}\n      };\n      updateViewportVar();\n      if (g.visualViewport && typeof g.visualViewport.addEventListener === 'function') {\n        g.visualViewport.addEventListener('resize', updateViewportVar, { passive: true });\n      } else if (typeof g.addEventListener === 'function') {\n        g.addEventListener('resize', updateViewportVar, { passive: true });\n      }\n\n      // Fix stuck fixed-header / displaced viewport when dismissing iOS 15 soft keyboard\n      var preFocusScrollY = null;\n      var preFocusScrollX = null;\n      doc.addEventListener(\n        'focusin',\n        function (e) {\n          var t = e && e.target;\n          if (!t) return;\n          var tag = (t.tagName || '').toUpperCase();\n          if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || t.isContentEditable) {\n            preFocusScrollY = g.scrollY || g.pageYOffset || 0;\n            preFocusScrollX = g.scrollX || g.pageXOffset || 0;\n          }\n        },\n        true\n      );\n\n      doc.addEventListener(\n        'focusout',\n        function (e) {\n          var t = e && e.target;\n          if (!t) return;\n          var tag = (t.tagName || '').toUpperCase();\n          if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || t.isContentEditable) {\n            g.setTimeout(function () {\n              var active = doc.activeElement;\n              var activeTag = active && active.tagName ? active.tagName.toUpperCase() : '';\n              if (\n                activeTag === 'INPUT' ||\n                activeTag === 'TEXTAREA' ||\n                activeTag === 'SELECT' ||\n                (active && active.isContentEditable)\n              ) {\n                return;\n              }\n              // Nudge scroll by 0px to force iOS 15 WebKit compositor to resync fixed layers\n              var curX = g.scrollX || g.pageXOffset || 0;\n              var curY = g.scrollY || g.pageYOffset || 0;\n              var maxScrollY = g.Math.max(\n                0,\n                (doc.documentElement ? doc.documentElement.scrollHeight : 0) - (g.innerHeight || 0)\n              );\n              if (curY > maxScrollY && preFocusScrollY !== null) {\n                g.scrollTo(preFocusScrollX || 0, g.Math.min(preFocusScrollY, maxScrollY));\n              } else {\n                g.scrollTo(curX, curY);\n              }\n            }, 90);\n          }\n        },\n        true\n      );\n      applied.push('KeyboardScrollFix');\n    }\n\n    // 2. Patch inline `<style>` tags when container queries or legacy CSS features need downgrading\n    if (options.fixCss !== false && (!caps.supportsContainerQueries || !caps.supportsCascadeLayers || !caps.supportsDvh)) {\n      var patchStyleNode = function (node) {\n        if (!node || node.tagName !== 'STYLE' || node.__slfPatched) return;\n        node.__slfPatched = true;\n        var raw = node.textContent;\n        if (!raw) return;\n        var next = transformCssForLegacyWebKit(raw, caps);\n        if (next !== raw) {\n          node.textContent = next;\n        }\n      };\n\n      var scanStyles = function () {\n        if (!doc.querySelectorAll) return;\n        var styles = doc.querySelectorAll('style');\n        for (var i = 0; i < styles.length; i++) patchStyleNode(styles[i]);\n      };\n\n      if (doc.readyState === 'loading') {\n        doc.addEventListener('DOMContentLoaded', scanStyles, { once: true });\n      } else {\n        scanStyles();\n      }\n\n      if (typeof g.MutationObserver === 'function' && doc.documentElement) {\n        var obs = new g.MutationObserver(function (mutations) {\n          for (var i = 0; i < mutations.length; i++) {\n            var added = mutations[i].addedNodes;\n            for (var j = 0; j < added.length; j++) {\n              var n = added[j];\n              if (!n || n.nodeType !== 1) continue;\n              if (n.tagName === 'STYLE') patchStyleNode(n);\n              else if (n.querySelectorAll) {\n                var inner = n.querySelectorAll('style');\n                for (var k = 0; k < inner.length; k++) patchStyleNode(inner[k]);\n              }\n            }\n          }\n        });\n        obs.observe(doc.documentElement, { childList: true, subtree: true });\n      }\n      applied.push('CSSContainerFallback');\n    }\n  }\n\n  function installUserAgentSpoof(g, customUa, applied) {\n    if (!g.navigator) return;\n    var targetUa = customUa || MODERN_IOS_UA;\n    var targetAppVersion = targetUa.replace(/^Mozilla\\//, '');\n    try {\n      Object.defineProperty(g.navigator, 'userAgent', {\n        get: function () {\n          return targetUa;\n        },\n        configurable: true\n      });\n      Object.defineProperty(g.navigator, 'appVersion', {\n        get: function () {\n          return targetAppVersion;\n        },\n        configurable: true\n      });\n      applied.push('UserAgentSpoof(17.6)');\n    } catch (_) {}\n  }\n\n  function installDiagnosticsBridge(g, report) {\n    var emitToContentScript = function () {\n      try {\n        if (g.document && typeof g.CustomEvent === 'function') {\n          g.document.dispatchEvent(\n            new g.CustomEvent('__SafariLegacyFixReport__', {\n              detail: JSON.stringify(report)\n            })\n          );\n        }\n      } catch (_) {}\n    };\n\n    if (typeof g.addEventListener === 'function') {\n      g.addEventListener(\n        'error',\n        function (evt) {\n          var msg = String((evt && evt.message) || '');\n          var file = String((evt && evt.filename) || '');\n          var isRegexSyntax =\n            msg.indexOf('Invalid regular expression') !== -1 ||\n            msg.indexOf('SyntaxError') !== -1;\n          report.errors.push({\n            type: isRegexSyntax ? 'Syntax/RegExp' : 'RuntimeError',\n            message: msg.slice(0, 240),\n            source: file.slice(0, 180),\n            line: (evt && evt.lineno) || 0\n          });\n          if (report.errors.length > 15) report.errors.shift();\n          emitToContentScript();\n        },\n        true\n      );\n\n      g.addEventListener('unhandledrejection', function (evt) {\n        var reason = evt && evt.reason;\n        var msg = reason && reason.message ? String(reason.message) : String(reason || 'Unhandled Promise rejection');\n        report.errors.push({\n          type: 'PromiseRejection',\n          message: msg.slice(0, 240),\n          source: '',\n          line: 0\n        });\n        if (report.errors.length > 15) report.errors.shift();\n        emitToContentScript();\n      });\n    }\n\n    if (g.document && typeof g.document.addEventListener === 'function') {\n      g.document.addEventListener('__SafariLegacyFixPing__', emitToContentScript);\n    }\n    emitToContentScript();\n  }\n\n  function installLegacyFixes(globalObj, options) {\n    var g = globalObj || (typeof window !== 'undefined' ? window : globalThis);\n    var opts = options || {};\n    if (g.__SAFARI_LEGACY_FIX_INSTALLED__) {\n      return g.__SAFARI_LEGACY_FIX_REPORT__;\n    }\n    if (opts.enabled === false) {\n      return { installed: false, applied: [], errors: [] };\n    }\n\n    var applied = [];\n    if (opts.fixJs !== false) {\n      installJsPolyfills(g, applied);\n    }\n    if (opts.spoofUa === true) {\n      installUserAgentSpoof(g, opts.customUa, applied);\n    }\n    installCssAndViewportFixes(g, opts, applied);\n\n    var report = {\n      installed: true,\n      applied: applied,\n      errors: [],\n      timestamp: Date.now()\n    };\n\n    g.__SAFARI_LEGACY_FIX_INSTALLED__ = true;\n    g.__SAFARI_LEGACY_FIX_REPORT__ = report;\n    installDiagnosticsBridge(g, report);\n    return report;\n  }\n\n  return {\n    MODERN_IOS_UA: MODERN_IOS_UA,\n    installLegacyFixes: installLegacyFixes,\n    transformCssForLegacyWebKit: transformCssForLegacyWebKit\n  };\n});" +
+        '}';
+      document.documentElement.appendChild(bridge);
+      bridge.remove();
+    }
+  } catch (_) {}
+
+  if (pageGlobal.__SafariRebornPanelFactory__) {
+    pageGlobal.__SafariRebornPanelFactory__.initUserscriptUi(
+      pageGlobal,
+      SITE_STORE_NAME,
+      siteCfg,
+      report
+    );
+  }
+})();
