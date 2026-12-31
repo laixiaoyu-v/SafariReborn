@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import zlib from 'node:zlib';
 import { fileURLToPath } from 'node:url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -16,11 +17,30 @@ function buildDylibPayloads() {
     .replace(/\/\/# sourceMappingURL=.*$/m, '')
     .trim();
 
+  // 0b. Embedded `@jsquash/avif` WASM decoder (zlib-compressed into `__TEXT,__const`, loaded lazily over IPC!)
+  const avifGluePath = path.join(rootDir, 'node_modules/@jsquash/avif/codec/dec/avif_dec.js');
+  const avifWasmPath = path.join(rootDir, 'node_modules/@jsquash/avif/codec/dec/avif_dec.wasm');
+  if (!fs.existsSync(avifGluePath) || !fs.existsSync(avifWasmPath)) {
+    throw new Error('Missing @jsquash/avif decoder files — run `npm install` first.');
+  }
+  const rawAvifGlue = fs.readFileSync(avifGluePath, 'utf8');
+  const patchedAvifGlue =
+    "var __slf_im={url:'https://localhost/'};\n" +
+    rawAvifGlue
+      .replace(/\bimport\.meta\b/g, '__slf_im')
+      .replace(/export\s+default\s+Module\s*;?/, 'return Module;')
+      .trim();
+  const rawAvifWasm = fs.readFileSync(avifWasmPath);
+  const compressedAvifWasm = zlib.deflateSync(rawAvifWasm, { level: 9 });
+
   const cssUniversalCode = fs
     .readFileSync(path.join(rootDir, 'src/shared/css-universal.js'), 'utf8')
     .trim();
   const webApisUniversalCode = fs
     .readFileSync(path.join(rootDir, 'src/shared/web-apis-universal.js'), 'utf8')
+    .trim();
+  const avifUniversalCode = fs
+    .readFileSync(path.join(rootDir, 'src/shared/avif-universal.js'), 'utf8')
     .trim();
   const coreCode = fs
     .readFileSync(path.join(rootDir, 'src/shared/polyfills-core.js'), 'utf8')
@@ -33,7 +53,7 @@ function buildDylibPayloads() {
     .trim();
 
   // 1. Page World Script (`WKContentWorld.pageWorld` at `AtDocumentStart`, all frames)
-  const pageWorldScript = `/*__SLF_PAGE_V2__*/(function () {
+  const pageWorldScript = `/*__SLF_PAGE_V21__*/(function () {
   'use strict';
   if (window.__SAFARI_REBORN_DYLIB_PAGE__) return;
   window.__SAFARI_REBORN_DYLIB_PAGE__ = true;
@@ -80,6 +100,9 @@ ${coreJsMinified}
   // --- Universal CSS Compiler (color-mix, oklch, CSS Nesting, selector protection) ---
 ${cssUniversalCode}
 
+  // --- Universal AVIF Image Compatibility (CDN -> WebP + WASM Software Decode) ---
+${avifUniversalCode}
+
   // --- Universal Modern Web & DOM APIs (Constructable Stylesheets, ReadableStream asyncIterator, scheduler, locks, screen.orientation) ---
 ${webApisUniversalCode}
 
@@ -101,6 +124,10 @@ ${panelCode}
     report.applied.unshift('core-js(ES2025+)');
   }
 
+  if (siteCfg.enabled && window.__SafariRebornAvif__) {
+    window.__SafariRebornAvif__.installPageWorldAvifSupport(window, report);
+  }
+
   if (siteCfg.enabled && window.__SafariRebornWebApis__ && factory) {
     var caps = factory.detectCssCapabilities ? factory.detectCssCapabilities(window) : {};
     var transformFn = function (rawCss) {
@@ -113,7 +140,6 @@ ${panelCode}
     window.__SafariRebornEsmRescue__.installSafeRegExpWrapper(window);
     window.__SafariRebornEsmRescue__.installInteractiveDomPolyfills(window, report.applied);
 
-    // Track syntax errors caught in pageWorld so isolatedWorld can auto-rescue strict-CSP sites too!
     window.addEventListener(
       'error',
       function (evt) {
@@ -132,7 +158,6 @@ ${panelCode}
       true
     );
 
-    // Receive ESM/Syntax rescue telemetry from companion isolated WKContentWorld on strict-CSP sites
     document.addEventListener('__SafariRebornIsolatedReport__', function (evt) {
       try {
         var iso = JSON.parse((evt && evt.detail) || '{}');
@@ -151,7 +176,6 @@ ${panelCode}
       } catch (_) {}
     });
 
-    // Attempt pageWorld syntax/ESM rescue in capture-phase DOMContentLoaded if page CSP allows Function/AsyncFunction
     var tryPageWorldRescue = function () {
       try {
         // eslint-disable-next-line no-new-func
@@ -160,9 +184,7 @@ ${panelCode}
           document.documentElement.setAttribute('data-slf-esm-owner', 'page');
         }
         window.__SafariRebornEsmRescue__.bootEsmRescueIfNeeded(window, report, siteCfg);
-      } catch (_) {
-        // Strict CSP blocked eval in pageWorld -> isolatedWorld bubble listener will seamlessly take over!
-      }
+      } catch (_) {}
     };
 
     if (document.readyState === 'loading') {
@@ -183,8 +205,7 @@ ${panelCode}
 })();`;
 
   // 2. Isolated WKContentWorld Script (`SafariRebornIsolated` at `AtDocumentStart`, main frame)
-  // WebKit C++ `ContentSecurityPolicy.cpp` unconditionally sets `setEvalEnabled(true)` for non-normal worlds!
-  const isolatedWorldScript = `/*__SLF_ISO_V2__*/(function () {
+  const isolatedWorldScript = `/*__SLF_ISO_V21__*/(function () {
   'use strict';
   if (window.__SAFARI_REBORN_DYLIB_ISOLATED__) return;
   window.__SAFARI_REBORN_DYLIB_ISOLATED__ = true;
@@ -195,7 +216,8 @@ ${panelCode}
     var saved = window.localStorage.getItem(SITE_STORE_NAME);
     if (saved) {
       var parsed = JSON.parse(saved);
-      if (parsed.enabled === false || parsed.fixJs === false) return;
+      if (parsed.enabled === false) return;
+      siteCfg.fixJs = parsed.fixJs !== false;
       siteCfg.forceTranspile = parsed.forceTranspile === true;
     }
   } catch (_) {}
@@ -208,13 +230,21 @@ ${coreJsMinified}
 
 ${cssUniversalCode}
 
+${avifUniversalCode}
+
 ${webApisUniversalCode}
 
 ${coreCode}
 
 ${esmRescueCode}
 
+  // Always activate the lazy on-demand WASM AVIF software decoder listener in isolated world (0 KB cost until requested!)
+  if (window.__SafariRebornAvif__) {
+    window.__SafariRebornAvif__.installIsolatedWorldAvifDecoder(window);
+  }
+
   function maybeBootIsolatedEsmRescue() {
+    if (!siteCfg.fixJs) return;
     var root = document.documentElement;
     if (root && root.getAttribute('data-slf-esm-owner') === 'page') {
       return;
@@ -271,14 +301,14 @@ ${esmRescueCode}
   }
 })();`;
 
-  function toCByteArray(name, str) {
-    const buf = Buffer.from(str, 'utf8');
+  function toCByteArrayFromBuffer(name, buf, nullTerminate = true) {
     const chunks = [];
     for (let i = 0; i < buf.length; i += 24) {
       const slice = buf.subarray(i, Math.min(i + 24, buf.length));
       chunks.push('  ' + Array.from(slice).join(','));
     }
-    return `static const unsigned char ${name}[] = {\n${chunks.join(',\n')},\n  0\n};\nstatic const unsigned long ${name}_len = ${buf.length}UL;\n`;
+    const tail = nullTerminate ? ',\n  0' : '';
+    return `static const unsigned char ${name}[] = {\n${chunks.join(',\n')}${tail}\n};\nstatic const unsigned long ${name}_len = ${buf.length}UL;\n`;
   }
 
   const outDir = path.join(rootDir, 'dylib/generated');
@@ -291,17 +321,24 @@ ${esmRescueCode}
 #ifndef SAFARI_REBORN_PAYLOAD_H
 #define SAFARI_REBORN_PAYLOAD_H
 
-${toCByteArray('kSafariRebornPagePayload', pageWorldScript)}
-${toCByteArray('kSafariRebornIsolatedPayload', isolatedWorldScript)}
+${toCByteArrayFromBuffer('kSafariRebornPagePayload', Buffer.from(pageWorldScript, 'utf8'), true)}
+${toCByteArrayFromBuffer('kSafariRebornIsolatedPayload', Buffer.from(isolatedWorldScript, 'utf8'), true)}
+${toCByteArrayFromBuffer('kSafariRebornAvifGluePayload', Buffer.from(patchedAvifGlue, 'utf8'), true)}
+${toCByteArrayFromBuffer('kSafariRebornAvifWasmZlib', compressedAvifWasm, false)}
+static const unsigned long kSafariRebornAvifWasmRawLen = ${rawAvifWasm.length}UL;
 
 #endif // SAFARI_REBORN_PAYLOAD_H
 `;
 
   fs.writeFileSync(path.join(outDir, 'SafariRebornPayload.h'), headerContent, 'utf8');
   console.log(
-    `[build:dylib] Generated dylib/generated/SafariRebornPayload.h (page=${(
-      pageWorldScript.length / 1024
-    ).toFixed(1)} KB, isolated=${(isolatedWorldScript.length / 1024).toFixed(1)} KB)`
+    `[build:dylib] Generated SafariRebornPayload.h (page=${(pageWorldScript.length / 1024).toFixed(
+      1
+    )} KB, isolated=${(isolatedWorldScript.length / 1024).toFixed(
+      1
+    )} KB, avifWasmZlib=${(compressedAvifWasm.length / 1024).toFixed(1)} KB from ${(
+      rawAvifWasm.length / 1024
+    ).toFixed(1)} KB)`
   );
 }
 

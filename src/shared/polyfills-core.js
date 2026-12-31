@@ -755,7 +755,7 @@
     var out = cssText;
     var cssUni = getCssUniversalHelper(typeof globalThis !== 'undefined' ? globalThis : null);
 
-    // 0. Native CSS Nesting flattening + color-mix() / oklch() / modern pseudo-selector protection
+    // 0. Native CSS Nesting flattening + color-mix() / oklch() / modern pseudo-selector protection + AVIF CSS url() rewrite
     if (cssUni) {
       if (caps.supportsCssNesting === false) {
         out = cssUni.flattenCssNestingIfNeeded(out, false);
@@ -768,6 +768,14 @@
         );
       }
       out = cssUni.protectModernPseudoSelectors(out);
+    }
+    if (caps.supportsOverflowClip === false && out.indexOf('avif') !== -1) {
+      var avifHelper =
+        (typeof globalThis !== 'undefined' && globalThis && globalThis.__SafariRebornAvif__) ||
+        (typeof root !== 'undefined' && root && root.__SafariRebornAvif__);
+      if (avifHelper && typeof avifHelper.rewriteCssAvifUrls === 'function') {
+        out = avifHelper.rewriteCssAvifUrls(out);
+      }
     }
 
     // 1. Container queries fallback (missing on iOS 15.7!)

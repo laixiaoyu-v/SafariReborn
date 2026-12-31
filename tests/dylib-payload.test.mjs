@@ -23,8 +23,8 @@ test('Chrome dylib v2.0 payload embeds core-js-bundle, removes Safari UA spoofin
   const header = fs.readFileSync(headerPath, 'utf8');
   const panelCode = fs.readFileSync(panelPath, 'utf8');
 
-  assert.ok(pageCode.startsWith('/*__SLF_PAGE_V2__*/'));
-  assert.ok(isoCode.startsWith('/*__SLF_ISO_V2__*/'));
+  assert.ok(pageCode.startsWith('/*__SLF_PAGE_V21__*/'));
+  assert.ok(isoCode.startsWith('/*__SLF_ISO_V21__*/'));
 
   // Verify Safari 17.6 UA spoofing toggle is completely removed from panel UI
   assert.doesNotMatch(panelCode, /伪装 iOS 17\.6 Safari/);

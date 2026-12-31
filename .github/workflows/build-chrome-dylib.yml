@@ -51,6 +51,7 @@ jobs:
             -O2 \
             -Wall -Wextra -Wno-unused-parameter \
             -install_name "@rpath/SafariReborn.dylib" \
+            -lz \
             -framework Foundation \
             -framework UIKit \
             -framework WebKit \

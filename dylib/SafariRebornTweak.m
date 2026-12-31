@@ -1,11 +1,14 @@
 /**
- * SafariReborn.dylib v2.0 — Universal TrollFools Tweak for Chrome iOS (com.google.chrome.ios & WKWebView browsers on iOS 15)
+ * SafariReborn.dylib v2.1 — Universal TrollFools Tweak for Chrome iOS (com.google.chrome.ios & WKWebView browsers on iOS 15)
  *
  * Pure Objective-C Runtime Swizzling (Zero CydiaSubstrate / ElleKit dependency — 100% stock non-jailbroken TrollStore + TrollFools ready!)
  *
- * Embeds full `core-js-bundle` (ES2015-ES2025+), Constructable Stylesheets, ReadableStream async iteration,
- * universal CSS downgrade compiler (`@media` ranges, `@container`, `color-mix`, `oklch`, CSS Nesting),
- * and automatic JS syntax / ES module transpiler across all opened tabs (Normal, Incognito, Popups, Subframes).
+ * Includes:
+ * - Full `core-js-bundle` (ES2015-ES2025+)
+ * - Universal AVIF Image Compatibility (0ms Smart CDN -> WebP rewrite + lazy zlib-compressed `libavif` WebAssembly software decoder!)
+ * - Constructable Stylesheets, ReadableStream async iteration, Popover API, checkVisibility, requestSubmit, scheduler, locks
+ * - Universal CSS downgrade compiler (`@media` ranges, `@container`, `color-mix`, `oklch`, CSS Nesting)
+ * - Automatic JS syntax / ES module transpiler across all opened tabs
  */
 
 #import <Foundation/Foundation.h>
@@ -13,11 +16,23 @@
 #import <WebKit/WebKit.h>
 #import <objc/runtime.h>
 #import <os/log.h>
+#include <zlib.h>
 
 #include "generated/SafariRebornPayload.h"
 
-static NSString *const kSLFPageMarkerPrefix = @"/*__SLF_PAGE_V2__*/";
-static NSString *const kSLFIsoMarkerPrefix = @"/*__SLF_ISO_V2__*/";
+static const void *kSLFAvifBridgeInstalledKey = &kSLFAvifBridgeInstalledKey;
+static NSString *const kSLFAvifHandlerName = @"__safariRebornAvif";
+static NSString *const kSLFPageMarkerPrefix = @"/*__SLF_PAGE_V21__*/";
+static NSString *const kSLFIsoMarkerPrefix = @"/*__SLF_ISO_V21__*/";
+
+static WKContentWorld *SLFIsolatedContentWorld(void) API_AVAILABLE(ios(14.0)) {
+  static WKContentWorld *sWorld = nil;
+  static dispatch_once_t onceToken;
+  dispatch_once(&onceToken, ^{
+    sWorld = [WKContentWorld worldWithName:@"SafariRebornIsolated"];
+  });
+  return sWorld;
+}
 
 static NSString *SLFPagePayloadString(void) {
   static NSString *sPageSource = nil;
@@ -39,6 +54,28 @@ static NSString *SLFIsolatedPayloadString(void) {
                                         encoding:NSUTF8StringEncoding];
   });
   return sIsoSource;
+}
+
+static NSDictionary *SLFLazyAvifWasmCodecBundle(void) {
+  static NSDictionary *sBundle = nil;
+  static dispatch_once_t onceToken;
+  dispatch_once(&onceToken, ^{
+    NSString *glue = [[NSString alloc] initWithBytes:kSafariRebornAvifGluePayload
+                                              length:kSafariRebornAvifGluePayload_len
+                                            encoding:NSUTF8StringEncoding];
+    NSMutableData *rawWasm = [NSMutableData dataWithLength:kSafariRebornAvifWasmRawLen];
+    uLongf destLen = (uLongf)kSafariRebornAvifWasmRawLen;
+    int zRet = uncompress((Bytef *)rawWasm.mutableBytes,
+                          &destLen,
+                          (const Bytef *)kSafariRebornAvifWasmZlib,
+                          (uLong)kSafariRebornAvifWasmZlib_len);
+    if (zRet == Z_OK && glue.length > 0) {
+      [rawWasm setLength:destLen];
+      NSString *b64 = [rawWasm base64EncodedStringWithOptions:0];
+      sBundle = @{@"glue" : glue, @"wasmBase64" : b64};
+    }
+  });
+  return sBundle;
 }
 
 static WKUserScript *SLFSharedPageUserScript(void) {
@@ -68,15 +105,96 @@ static WKUserScript *SLFSharedIsolatedUserScript(void) {
     if (@available(iOS 14.0, *)) {
       NSString *src = SLFIsolatedPayloadString();
       if (!src.length) return;
-      WKContentWorld *isoWorld = [WKContentWorld worldWithName:@"SafariRebornIsolated"];
       sIsoScript = [[WKUserScript alloc] initWithSource:src
                                           injectionTime:WKUserScriptInjectionTimeAtDocumentStart
                                        forMainFrameOnly:YES
-                                         inContentWorld:isoWorld];
+                                         inContentWorld:SLFIsolatedContentWorld()];
     }
   });
   return sIsoScript;
 }
+
+#pragma mark - Lazy AVIF WASM & Cross-Origin Image Byte Provider (Isolated World Only)
+
+API_AVAILABLE(ios(14.0))
+@interface SLFAvifBridgeHandler : NSObject <WKScriptMessageHandlerWithReply>
++ (instancetype)sharedHandler;
+@end
+
+@implementation SLFAvifBridgeHandler
+
++ (instancetype)sharedHandler {
+  static SLFAvifBridgeHandler *sHandler = nil;
+  static dispatch_once_t onceToken;
+  dispatch_once(&onceToken, ^{
+    sHandler = [[SLFAvifBridgeHandler alloc] init];
+  });
+  return sHandler;
+}
+
+- (void)userContentController:(WKUserContentController *)userContentController
+      didReceiveScriptMessage:(WKScriptMessage *)message
+                 replyHandler:(void (^)(id _Nullable, NSString *_Nullable))replyHandler {
+  id body = message.body;
+  if ([body isKindOfClass:[NSString class]] && [(NSString *)body isEqualToString:@"getCodec"]) {
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+      NSDictionary *bundle = SLFLazyAvifWasmCodecBundle();
+      dispatch_async(dispatch_get_main_queue(), ^{
+        if (bundle) {
+          replyHandler(bundle, nil);
+        } else {
+          replyHandler(nil, @"Failed to inflate embedded AVIF WASM codec");
+        }
+      });
+    });
+    return;
+  }
+
+  if ([body isKindOfClass:[NSDictionary class]]) {
+    NSDictionary *req = (NSDictionary *)body;
+    NSString *cmd = req[@"cmd"];
+    if ([cmd isEqualToString:@"fetchBytes"]) {
+      NSString *urlStr = req[@"url"];
+      NSString *referer = req[@"referer"];
+      NSURL *url = [urlStr isKindOfClass:[NSString class]] ? [NSURL URLWithString:urlStr] : nil;
+      NSString *scheme = url.scheme.lowercaseString;
+      if (!url || (![scheme isEqualToString:@"http"] && ![scheme isEqualToString:@"https"])) {
+        replyHandler(nil, @"Invalid AVIF image URL");
+        return;
+      }
+
+      NSMutableURLRequest *urlReq = [NSMutableURLRequest requestWithURL:url
+                                                            cachePolicy:NSURLRequestReturnCacheDataElseLoad
+                                                        timeoutInterval:15.0];
+      if ([referer isKindOfClass:[NSString class]] && referer.length > 0) {
+        [urlReq setValue:referer forHTTPHeaderField:@"Referer"];
+      }
+      NSURLSessionDataTask *task = [[NSURLSession sharedSession]
+          dataTaskWithRequest:urlReq
+            completionHandler:^(NSData *_Nullable data, NSURLResponse *_Nullable response, NSError *_Nullable error) {
+              NSHTTPURLResponse *httpRes = [response isKindOfClass:[NSHTTPURLResponse class]]
+                                               ? (NSHTTPURLResponse *)response
+                                               : nil;
+              if (error || !data.length || (httpRes && (httpRes.statusCode < 200 || httpRes.statusCode >= 300))) {
+                dispatch_async(dispatch_get_main_queue(), ^{
+                  replyHandler(nil, error.localizedDescription ?: @"HTTP error fetching AVIF");
+                });
+                return;
+              }
+              NSString *b64 = [data base64EncodedStringWithOptions:0];
+              dispatch_async(dispatch_get_main_queue(), ^{
+                replyHandler(b64, nil);
+              });
+            }];
+      [task resume];
+      return;
+    }
+  }
+
+  replyHandler(nil, @"Unsupported command");
+}
+
+@end
 
 #pragma mark - Idempotent UserScript Installer
 
@@ -119,6 +237,18 @@ static void SLFEnsureScriptsInstalledOnController(WKUserContentController *contr
         [controller addUserScript:isoScript];
       }
     }
+
+    if (@available(iOS 14.0, *)) {
+      NSNumber *bridgeAdded = objc_getAssociatedObject(controller, kSLFAvifBridgeInstalledKey);
+      if (![bridgeAdded boolValue]) {
+        objc_setAssociatedObject(controller, kSLFAvifBridgeInstalledKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        [controller removeScriptMessageHandlerForName:kSLFAvifHandlerName
+                                         contentWorld:SLFIsolatedContentWorld()];
+        [controller addScriptMessageHandlerWithReply:[SLFAvifBridgeHandler sharedHandler]
+                                        contentWorld:SLFIsolatedContentWorld()
+                                                name:kSLFAvifHandlerName];
+      }
+    }
   } @catch (NSException *exception) {
     // Never allow unexpected WebKit proxy exceptions to disrupt Chrome
   }
@@ -129,7 +259,6 @@ static void SLFEnsureScriptsInstalledOnController(WKUserContentController *contr
 static id slf_uccInit(id self, SEL _cmd) {
   id instance = orig_uccInit ? orig_uccInit(self, _cmd) : self;
   if (instance) {
-    // Attach at index 0 immediately upon creation so our AtDocumentStart scripts run BEFORE Chrome's own scripts!
     SLFEnsureScriptsInstalledOnController((WKUserContentController *)instance);
   }
   return instance;
@@ -139,8 +268,7 @@ static void slf_removeAllUserScripts(id self, SEL _cmd) {
   if (orig_removeAllUserScripts) {
     orig_removeAllUserScripts(self, _cmd);
   }
-  // Chrome's JavaScriptFeatureManager calls removeAllUserScripts before re-adding its features;
-  // immediately re-seed ours at index 0!
+  objc_setAssociatedObject(self, kSLFAvifBridgeInstalledKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
   SLFEnsureScriptsInstalledOnController((WKUserContentController *)self);
 }
 
@@ -195,7 +323,7 @@ __attribute__((constructor))
 static void SafariRebornDylibInit(void) {
   @autoreleasepool {
     NSString *bundleId = [[NSBundle mainBundle] bundleIdentifier] ?: @"unknown";
-    os_log_info(OS_LOG_DEFAULT, "[SafariReborn.dylib v2.0] Injected into %{public}@ (iOS %{public}@)",
+    os_log_info(OS_LOG_DEFAULT, "[SafariReborn.dylib v2.1] Injected into %{public}@ (iOS %{public}@)",
                 bundleId, [[UIDevice currentDevice] systemVersion]);
 
     Class uccClass = [WKUserContentController class];
