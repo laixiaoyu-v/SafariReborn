@@ -133,8 +133,8 @@
         '<div class="sheet">' +
           '<div class="hdr">' +
             '<div>' +
-              '<div class="title">SafariReborn 内核修复</div>' +
-              '<div class="sub">' + (g.location.hostname || '本地页面') + ' · 三指轻点屏幕可随时呼出</div>' +
+              '<div class="title">SafariReborn 全量内核增强 v2.0</div>' +
+              '<div class="sub">' + (g.location.hostname || '本地页面') + ' · 内置 core-js 全家桶 + 通用编译器</div>' +
             '</div>' +
             '<button class="close-btn" id="slfClose">关闭</button>' +
           '</div>' +
@@ -144,15 +144,19 @@
               '<input type="checkbox" id="slfEn" ' + (currentConfig.enabled !== false ? 'checked' : '') + ' />' +
             '</div>' +
             '<div class="row">' +
-              '<div><div class="lbl">伪装 iOS 17.6 Safari 版本号</div><div class="desc">绕过网站“浏览器版本过低”拦截弹窗</div></div>' +
-              '<input type="checkbox" id="slfUa" ' + (currentConfig.spoofUa === true ? 'checked' : '') + ' />' +
-            '</div>' +
-            '<div class="row">' +
-              '<div><div class="lbl">CSS @container 降级与软键盘错位修复</div><div class="desc">修复响应式卡片丢失与收起键盘后页面悬空</div></div>' +
+              '<div><div class="lbl">CSS 全语法编译与软键盘错位修复</div><div class="desc">自动降级 @media范围 / color-mix / 嵌套 / @container</div></div>' +
               '<input type="checkbox" id="slfCss" ' + (currentConfig.fixCss !== false ? 'checked' : '') + ' />' +
             '</div>' +
             '<div class="row">' +
-              '<div><div class="lbl">隐藏右下角半透明 ⚙ 悬浮球</div><div class="desc">隐藏后仍可通过网址加 #slf-panel 呼出</div></div>' +
+              '<div><div class="lbl">强制深度转译此网站全部 JS</div><div class="desc">默认遇报错自动转译；若页面仍卡加载可手动强开</div></div>' +
+              '<input type="checkbox" id="slfForceJs" ' + (currentConfig.forceTranspile === true ? 'checked' : '') + ' />' +
+            '</div>' +
+            '<div class="row">' +
+              '<div><div class="lbl">拦截此网站 ServiceWorker</div><div class="desc">修复离线缓存/后台线程新语法导致的无限转圈</div></div>' +
+              '<input type="checkbox" id="slfBlockSw" ' + (currentConfig.blockServiceWorker === true ? 'checked' : '') + ' />' +
+            '</div>' +
+            '<div class="row">' +
+              '<div><div class="lbl">隐藏右下角半透明 ⚙ 悬浮球</div><div class="desc">隐藏后仍可双击右下角或网址加 #slf-panel 呼出</div></div>' +
               '<input type="checkbox" id="slfHideFab" ' + (currentConfig.hideFab === true ? 'checked' : '') + ' />' +
             '</div>' +
           '</div>' +
@@ -180,15 +184,17 @@
 
       root.getElementById('slfSave').addEventListener('click', function () {
         var en = root.getElementById('slfEn').checked;
-        var ua = root.getElementById('slfUa').checked;
         var css = root.getElementById('slfCss').checked;
+        var forceJs = root.getElementById('slfForceJs').checked;
+        var blockSw = root.getElementById('slfBlockSw').checked;
         var hideFab = root.getElementById('slfHideFab').checked;
         saveConfigAndReload({
           enabled: en,
           fixJs: true,
           fixCss: css,
           fixViewportAndKeyboard: css,
-          spoofUa: ua,
+          forceTranspile: forceJs,
+          blockServiceWorker: blockSw,
           hideFab: hideFab
         });
       });
@@ -214,7 +220,7 @@
         pill = doc.createElement('div');
         pill.className = 'pill';
         pill.innerHTML =
-          '<span id="slfPillMsg">⚠️ 捕获到网页崩溃报错 · 点击诊断/改UA</span>' +
+          '<span id="slfPillMsg">⚠️ 捕获到网页脚本报错 · 点击开启深度转译急救</span>' +
           '<span class="pill-x" id="slfPillX">✕</span>';
         root.appendChild(pill);
         root.getElementById('slfPillMsg').addEventListener('click', function () {

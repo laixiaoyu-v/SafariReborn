@@ -1012,34 +1012,78 @@
   }
 
   /**
-   * Boots the full ES Module + ImportMap graph on Safari < 16.4 when the page uses `<script type="importmap">`
-   * or module scripts that crashed due to `static {}` / bare specifiers.
+   * Universal ES Module & Modern JS Syntax Rescue Engine for Safari < 16.4:
+   * Triggers automatically when ANY of the following holds:
+   * 1) Page uses `<script type="importmap">` (e.g. GitHub)
+   * 2) Page throws a parse-time `SyntaxError` / `Invalid regular expression` during script load (any Vite/Next/Nuxt/Webpack site!)
+   * 3) User explicitly enabled `options.forceTranspile === true` for this site in the `⚙` panel
    */
-  function bootEsmRescueIfNeeded(g, report) {
+  function bootEsmRescueIfNeeded(g, report, options) {
     var doc = g.document;
     if (!doc) return;
-    if (supportsNativeImportMapAndStaticBlocks()) return;
+    if (supportsNativeImportMapAndStaticBlocks() && !(options && options.forceTranspile)) return;
 
+    var opts = options || {};
     installSafeRegExpWrapper(g);
     installInteractiveDomPolyfills(g, report && report.applied);
 
-    var started = false;
-    function startRescue() {
-      if (started) return;
-      var importMapEl = doc.querySelector && doc.querySelector('script[type="importmap"]');
-      if (!importMapEl) return;
-      started = true;
+    var esmGraphBooted = false;
+    var rescuedClassicUrls = Object.create(null);
+    var pageBaseUrl = (g.location && g.location.href) || '';
+    var pageOrigin = (g.location && g.location.origin) || '';
+
+    function fetchScriptText(url) {
+      var sameOrigin = false;
+      try {
+        sameOrigin = new g.URL(url, pageBaseUrl).origin === pageOrigin;
+      } catch (_) {}
+      return g
+        .fetch(url, {
+          credentials: sameOrigin ? 'same-origin' : 'omit',
+          cache: 'force-cache'
+        })
+        .then(function (res) {
+          if (!res.ok) throw new g.Error('HTTP ' + res.status + ' loading ' + url);
+          return res.text();
+        });
+    }
+
+    function rescueSingleClassicScript(scriptUrl) {
+      if (!scriptUrl || rescuedClassicUrls[scriptUrl]) return;
+      rescuedClassicUrls[scriptUrl] = true;
+      fetchScriptText(scriptUrl)
+        .then(function (rawSource) {
+          var cleaned = rewriteSyntaxTokens(rawSource);
+          if (cleaned === rawSource) return;
+          // eslint-disable-next-line no-new-func
+          var fn = new g.Function(cleaned + '\n//# sourceURL=' + scriptUrl);
+          fn.call(g);
+          if (report && report.applied && report.applied.indexOf('ClassicScriptSyntaxRescue') === -1) {
+            report.applied.push('ClassicScriptSyntaxRescue');
+          }
+        })
+        .catch(function () {});
+    }
+
+    function startEsmGraphRescue(reasonTag) {
+      if (esmGraphBooted) return;
+      var moduleScripts = doc.querySelectorAll ? doc.querySelectorAll('script[type="module"]') : [];
+      if (!moduleScripts || !moduleScripts.length) return;
+      esmGraphBooted = true;
 
       var importMap = { imports: {}, scopes: {} };
-      try {
-        var parsed = JSON.parse(importMapEl.textContent || '{}');
-        if (parsed.imports) importMap.imports = parsed.imports;
-        if (parsed.scopes) importMap.scopes = parsed.scopes;
-      } catch (_) {}
+      var importMapEls = doc.querySelectorAll ? doc.querySelectorAll('script[type="importmap"]') : [];
+      for (var im = 0; im < importMapEls.length; im++) {
+        try {
+          var parsed = JSON.parse(importMapEls[im].textContent || '{}');
+          if (parsed.imports) Object.assign(importMap.imports, parsed.imports);
+          if (parsed.scopes) Object.assign(importMap.scopes, parsed.scopes);
+        } catch (_) {}
+      }
 
-      var pageBaseUrl = (g.location && g.location.href) || '';
       var inFlight = Object.create(null);
       var finalized = Object.create(null);
+      var AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
 
       function resolveSpecifier(spec, parentUrl) {
         if (importMap.imports && Object.prototype.hasOwnProperty.call(importMap.imports, spec)) {
@@ -1060,7 +1104,6 @@
         if (finalized[url]) return Promise.resolve(finalized[url]);
         var chain = visiting || Object.create(null);
         if (chain[url] && inFlight[url]) {
-          // Circular dependency (e.g. `core.js` importing `./core.js` at top level): return live namespace immediately!
           return Promise.resolve(inFlight[url].exportsObj);
         }
         if (inFlight[url]) return inFlight[url].promise;
@@ -1072,69 +1115,129 @@
         var nextChain = Object.assign(Object.create(null), chain);
         nextChain[url] = true;
 
-        var p = g
-          .fetch(url, { credentials: 'omit', cache: 'force-cache' })
-          .then(function (res) {
-            if (!res.ok) throw new Error('HTTP ' + res.status + ' loading ' + url);
-            return res.text();
-          })
-          .then(function (rawSource) {
-            var transformed = transformModernJsModule(rawSource);
-            var AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
-            var fn = new AsyncFunction(
-              '__slf_import',
-              '__slf_exports',
-              '__slf_meta',
-              transformed + '\n//# sourceURL=' + url
-            );
-            var childImport = function (childSpec) {
-              return loadModuleSafe(String(childSpec), url, nextChain);
-            };
-            return fn(childImport, exportsObj, { url: url }).then(function () {
-              finalized[url] = exportsObj;
-              return exportsObj;
-            });
+        var p = fetchScriptText(url).then(function (rawSource) {
+          var transformed = transformModernJsModule(rawSource);
+          var fn = new AsyncFunction(
+            '__slf_import',
+            '__slf_exports',
+            '__slf_meta',
+            transformed + '\n//# sourceURL=' + url
+          );
+          var childImport = function (childSpec) {
+            return loadModuleSafe(String(childSpec), url, nextChain);
+          };
+          return fn(childImport, exportsObj, { url: url }).then(function () {
+            finalized[url] = exportsObj;
+            return exportsObj;
           });
+        });
 
         inFlight[url] = { promise: p, exportsObj: exportsObj };
         return p;
       }
 
-      var moduleScripts = doc.querySelectorAll('script[type="module"][src]');
-      if (!moduleScripts.length) return;
-
-      if (report && report.applied) {
-        report.applied.push('ESM&ImportMapRescue(' + moduleScripts.length + ')');
+      function executeInlineModuleSource(inlineCode, idx) {
+        var virtualUrl = pageBaseUrl.replace(/#.*$/, '') + '__slf_inline_mod_' + idx + '.js';
+        var exportsObj = Object.create(null);
+        var transformed = transformModernJsModule(inlineCode);
+        var fn = new AsyncFunction(
+          '__slf_import',
+          '__slf_exports',
+          '__slf_meta',
+          transformed + '\n//# sourceURL=' + virtualUrl
+        );
+        var childImport = function (childSpec) {
+          return loadModuleSafe(String(childSpec), pageBaseUrl, null);
+        };
+        return fn(childImport, exportsObj, { url: pageBaseUrl });
       }
 
-      // Load entry `<script type="module" src="...">` sequentially in document order
+      if (report && report.applied) {
+        report.applied.push((reasonTag || 'ESMRescue') + '(' + moduleScripts.length + ')');
+      }
+
       var chainPromise = Promise.resolve();
       for (var s = 0; s < moduleScripts.length; s++) {
-        (function (scriptEl) {
-          var src = scriptEl.src || scriptEl.getAttribute('src');
-          if (!src) return;
+        (function (scriptEl, index) {
+          var src = scriptEl.src || (scriptEl.getAttribute && scriptEl.getAttribute('src'));
+          var inlineBody = !src ? scriptEl.textContent || '' : '';
+          if (!src && !inlineBody.trim()) return;
+
           chainPromise = chainPromise
             .then(function () {
-              return loadModuleSafe(src, pageBaseUrl, null);
+              if (src) return loadModuleSafe(src, pageBaseUrl, null);
+              return executeInlineModuleSource(inlineBody, index);
             })
             .catch(function (err) {
               if (report && report.errors) {
                 report.errors.push({
                   type: 'ESMRescueError',
                   message: String((err && err.message) || err).slice(0, 220),
-                  source: src,
+                  source: src || 'inline-module',
                   line: 0
                 });
               }
             });
-        })(moduleScripts[s]);
+        })(moduleScripts[s], s);
+      }
+
+      if (opts.forceTranspile && doc.querySelectorAll) {
+        var classicScripts = doc.querySelectorAll('script[src]:not([type="module"])');
+        for (var c = 0; c < classicScripts.length; c++) {
+          var cSrc = classicScripts[c].src || classicScripts[c].getAttribute('src');
+          if (cSrc) rescueSingleClassicScript(cSrc);
+        }
+      }
+    }
+
+    // Automatic SyntaxError / RegExp Lookbehind crash detector for ANY website!
+    if (typeof g.addEventListener === 'function') {
+      g.addEventListener(
+        'error',
+        function (evt) {
+          var msg = String((evt && evt.message) || '');
+          var isSyntaxCrash =
+            msg.indexOf('SyntaxError') !== -1 ||
+            msg.indexOf('Invalid regular expression') !== -1 ||
+            msg.indexOf('Unexpected token') !== -1 ||
+            msg.indexOf('Module specifier') !== -1;
+          if (!isSyntaxCrash) return;
+
+          var failedUrl = (evt && evt.filename) || '';
+          var hasModules = Boolean(doc.querySelector && doc.querySelector('script[type="module"]'));
+          if (hasModules && !esmGraphBooted) {
+            if (doc.readyState === 'loading') {
+              doc.addEventListener(
+                'DOMContentLoaded',
+                function () {
+                  startEsmGraphRescue('AutoSyntaxESMRescue');
+                },
+                { once: true }
+              );
+            } else {
+              startEsmGraphRescue('AutoSyntaxESMRescue');
+            }
+          } else if (failedUrl && /^https?:/i.test(failedUrl)) {
+            rescueSingleClassicScript(failedUrl);
+          }
+        },
+        true
+      );
+    }
+
+    function checkProactiveRescue() {
+      var hasImportMap = Boolean(doc.querySelector && doc.querySelector('script[type="importmap"]'));
+      if (hasImportMap) {
+        startEsmGraphRescue('ESM&ImportMapRescue');
+      } else if (opts.forceTranspile) {
+        startEsmGraphRescue('ForceTranspileRescue');
       }
     }
 
     if (doc.readyState === 'loading') {
-      doc.addEventListener('DOMContentLoaded', startRescue, { once: true });
+      doc.addEventListener('DOMContentLoaded', checkProactiveRescue, { once: true });
     } else {
-      startRescue();
+      checkProactiveRescue();
     }
   }
 

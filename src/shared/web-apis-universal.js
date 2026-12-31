@@ -1,0 +1,475 @@
+/**
+ * SafariReborn - Universal Modern Web & DOM API Polyfill Engine (Safari 16.0 – 18.4 -> iOS 15.7)
+ *
+ * Complements `core-js-bundle` (which covers all 400+ ECMAScript / JS built-ins) by filling in
+ * browser-specific WHATWG / W3C DOM & Web Platform APIs missing in iOS 15 WebKit:
+ * - Constructable Stylesheets (`new CSSStyleSheet()`, `replaceSync`, `replace`, `adoptedStyleSheets`)
+ * - `ReadableStream.prototype[Symbol.asyncIterator]` & `ReadableStream.from` (AI streaming apps!)
+ * - Declarative & Imperative HTML Popover API (`[popovertarget]`, `showPopover`, `hidePopover`, `togglePopover`)
+ * - `Element.prototype.checkVisibility`, `Element.prototype.attachInternals` (`ElementInternals`)
+ * - `HTMLFormElement.prototype.requestSubmit`
+ * - `screen.orientation` (`ScreenOrientation` API — video players & mobile web apps)
+ * - `window.scheduler` (`scheduler.postTask`, `scheduler.yield`)
+ * - `navigator.locks` (Web Locks API)
+ * - `AbortSignal.timeout` / `AbortSignal.any`, `requestIdleCallback`, `BroadcastChannel`
+ * - Optional per-site `ServiceWorker` bypass for broken offline PWAs
+ */
+(function (root, factory) {
+  if (typeof module === 'object' && module.exports) {
+    module.exports = factory();
+  } else {
+    root.__SafariRebornWebApis__ = factory();
+  }
+})(typeof globalThis !== 'undefined' ? globalThis : window, function () {
+  'use strict';
+
+  function installConstructableStylesheets(g, transformCssFn, applied) {
+    var doc = g.document;
+    if (!doc) return;
+
+    var canConstructNative = false;
+    try {
+      var probe = new g.CSSStyleSheet();
+      canConstructNative = typeof probe.replaceSync === 'function';
+    } catch (_) {
+      canConstructNative = false;
+    }
+    if (canConstructNative && 'adoptedStyleSheets' in doc) return;
+
+    var NativeCSSStyleSheet = g.CSSStyleSheet;
+
+    function PolyfillCSSStyleSheet(options) {
+      this._options = options || {};
+      this._cssText = '';
+      this._subscribers = [];
+      this.media = (options && options.media) || '';
+      this.disabled = Boolean(options && options.disabled);
+    }
+
+    if (NativeCSSStyleSheet && NativeCSSStyleSheet.prototype) {
+      try {
+        Object.setPrototypeOf(PolyfillCSSStyleSheet.prototype, NativeCSSStyleSheet.prototype);
+      } catch (_) {}
+    }
+
+    PolyfillCSSStyleSheet.prototype.replaceSync = function replaceSync(text) {
+      var raw = String(text == null ? '' : text);
+      this._cssText = typeof transformCssFn === 'function' ? transformCssFn(raw) : raw;
+      for (var i = 0; i < this._subscribers.length; i++) {
+        this._subscribers[i](this._cssText);
+      }
+    };
+
+    PolyfillCSSStyleSheet.prototype.replace = function replace(text) {
+      try {
+        this.replaceSync(text);
+        return Promise.resolve(this);
+      } catch (err) {
+        return Promise.reject(err);
+      }
+    };
+
+    g.CSSStyleSheet = PolyfillCSSStyleSheet;
+
+    function installAdoptedProp(targetProtoOrObj) {
+      if (!targetProtoOrObj || 'adoptedStyleSheets' in targetProtoOrObj) return;
+      Object.defineProperty(targetProtoOrObj, 'adoptedStyleSheets', {
+        configurable: true,
+        get: function () {
+          return this.__slfAdoptedSheets || [];
+        },
+        set: function (sheets) {
+          var list = Array.isArray(sheets) ? sheets.slice() : Array.from(sheets || []);
+          this.__slfAdoptedSheets = list;
+
+          // Clean previous mounted adopted `<style>` elements
+          if (this.__slfAdoptedNodes) {
+            for (var c = 0; c < this.__slfAdoptedNodes.length; c++) {
+              var oldEl = this.__slfAdoptedNodes[c].el;
+              var unsub = this.__slfAdoptedNodes[c].unsub;
+              if (unsub) unsub();
+              if (oldEl && oldEl.remove) oldEl.remove();
+            }
+          }
+          this.__slfAdoptedNodes = [];
+
+          var container = this === doc ? doc.head || doc.documentElement : this;
+          if (!container || !doc.createElement) return;
+
+          for (var i = 0; i < list.length; i++) {
+            (function (sheet, ownerList) {
+              if (!sheet) return;
+              var styleEl = doc.createElement('style');
+              styleEl.__slfPatched = true;
+              if (styleEl.setAttribute) styleEl.setAttribute('data-slf-adopted', '1');
+              styleEl.textContent = sheet._cssText || '';
+              if (sheet.disabled) styleEl.disabled = true;
+              container.appendChild(styleEl);
+
+              var listener = function (nextCss) {
+                styleEl.textContent = nextCss;
+              };
+              if (Array.isArray(sheet._subscribers)) {
+                sheet._subscribers.push(listener);
+              }
+              ownerList.push({
+                el: styleEl,
+                unsub: function () {
+                  if (Array.isArray(sheet._subscribers)) {
+                    var idx = sheet._subscribers.indexOf(listener);
+                    if (idx !== -1) sheet._subscribers.splice(idx, 1);
+                  }
+                }
+              });
+            })(list[i], this.__slfAdoptedNodes);
+          }
+        }
+      });
+    }
+
+    installAdoptedProp(g.Document && g.Document.prototype ? g.Document.prototype : doc);
+    if (g.ShadowRoot && g.ShadowRoot.prototype) {
+      installAdoptedProp(g.ShadowRoot.prototype);
+    }
+    applied.push('ConstructableStylesheets');
+  }
+
+  function installStreamingAsyncIterator(g, applied) {
+    var RS = g.ReadableStream;
+    if (!RS || !RS.prototype) return;
+
+    var asyncIterSym = g.Symbol && g.Symbol.asyncIterator;
+    if (asyncIterSym && typeof RS.prototype[asyncIterSym] !== 'function') {
+      var createStreamValues = function (options) {
+        var preventCancel = Boolean(options && options.preventCancel);
+        var reader = this.getReader();
+        var finished = false;
+        return {
+          next: function () {
+            return reader.read().then(function (res) {
+              if (res.done) {
+                finished = true;
+                reader.releaseLock();
+                return { done: true, value: undefined };
+              }
+              return { done: false, value: res.value };
+            });
+          },
+          return: function (val) {
+            if (!finished) {
+              finished = true;
+              if (!preventCancel) {
+                return reader.cancel(val).then(function () {
+                  reader.releaseLock();
+                  return { done: true, value: val };
+                });
+              }
+              reader.releaseLock();
+            }
+            return Promise.resolve({ done: true, value: val });
+          },
+          [asyncIterSym]: function () {
+            return this;
+          }
+        };
+      };
+
+      Object.defineProperty(RS.prototype, 'values', {
+        configurable: true,
+        writable: true,
+        value: createStreamValues
+      });
+      Object.defineProperty(RS.prototype, asyncIterSym, {
+        configurable: true,
+        writable: true,
+        value: function () {
+          return this.values();
+        }
+      });
+      applied.push('ReadableStream.asyncIterator');
+    }
+
+    if (typeof RS.from !== 'function') {
+      Object.defineProperty(RS, 'from', {
+        configurable: true,
+        writable: true,
+        value: function from(anyIterable) {
+          var iter =
+            anyIterable && asyncIterSym && typeof anyIterable[asyncIterSym] === 'function'
+              ? anyIterable[asyncIterSym]()
+              : anyIterable && g.Symbol && typeof anyIterable[g.Symbol.iterator] === 'function'
+              ? anyIterable[g.Symbol.iterator]()
+              : anyIterable;
+          return new RS({
+            pull: function (controller) {
+              return Promise.resolve(iter.next()).then(function (step) {
+                if (step.done) controller.close();
+                else controller.enqueue(step.value);
+              });
+            },
+            cancel: function (reason) {
+              if (iter && typeof iter.return === 'function') {
+                return iter.return(reason);
+              }
+            }
+          });
+        }
+      });
+    }
+  }
+
+  function installSchedulerAndLocks(g, applied) {
+    // 1. Prioritized Task Scheduling API (`scheduler.postTask` & `scheduler.yield` — Safari 17.4+)
+    if (!g.scheduler) {
+      g.scheduler = {
+        postTask: function postTask(callback, options) {
+          var opts = options || {};
+          var signal = opts.signal;
+          var delay = typeof opts.delay === 'number' && opts.delay > 0 ? opts.delay : 0;
+          if (opts.priority === 'background' && delay === 0) delay = 4;
+
+          return new Promise(function (resolve, reject) {
+            if (signal && signal.aborted) {
+              reject(signal.reason || new g.Error('Task aborted'));
+              return;
+            }
+            var timer = g.setTimeout(function () {
+              try {
+                resolve(callback());
+              } catch (err) {
+                reject(err);
+              }
+            }, delay);
+
+            if (signal && typeof signal.addEventListener === 'function') {
+              signal.addEventListener(
+                'abort',
+                function () {
+                  g.clearTimeout(timer);
+                  reject(signal.reason || new g.Error('Task aborted'));
+                },
+                { once: true }
+              );
+            }
+          });
+        },
+        yield: function schedulerYield() {
+          return new Promise(function (resolve) {
+            g.setTimeout(resolve, 0);
+          });
+        }
+      };
+      applied.push('scheduler.postTask/yield');
+    } else if (typeof g.scheduler.yield !== 'function') {
+      g.scheduler.yield = function schedulerYield() {
+        return new Promise(function (resolve) {
+          g.setTimeout(resolve, 0);
+        });
+      };
+    }
+
+    // 2. Web Locks API (`navigator.locks` fallback)
+    if (g.navigator && !g.navigator.locks) {
+      var lockChains = Object.create(null);
+      var lockManager = {
+        request: function request(name, optionsOrCb, maybeCb) {
+          var opts = typeof optionsOrCb === 'function' ? {} : optionsOrCb || {};
+          var cb = typeof optionsOrCb === 'function' ? optionsOrCb : maybeCb;
+          if (typeof cb !== 'function') {
+            return Promise.reject(new g.TypeError('Lock callback must be a function'));
+          }
+          var key = String(name);
+          if (opts.ifAvailable && lockChains[key]) {
+            return Promise.resolve(cb(null));
+          }
+          var prev = lockChains[key] || Promise.resolve();
+          var run = prev.then(function () {
+            if (opts.signal && opts.signal.aborted) {
+              throw opts.signal.reason || new g.Error('Lock request aborted');
+            }
+            var lockObj = { name: key, mode: opts.mode || 'exclusive' };
+            return Promise.resolve().then(function () {
+              return cb(lockObj);
+            });
+          });
+          var settled = run.then(
+            function () {
+              if (lockChains[key] === settled) delete lockChains[key];
+            },
+            function () {
+              if (lockChains[key] === settled) delete lockChains[key];
+            }
+          );
+          lockChains[key] = settled;
+          return run;
+        },
+        query: function query() {
+          return Promise.resolve({ held: [], pending: [] });
+        }
+      };
+      try {
+        Object.defineProperty(g.navigator, 'locks', {
+          configurable: true,
+          get: function () {
+            return lockManager;
+          }
+        });
+        applied.push('navigator.locks');
+      } catch (_) {}
+    }
+  }
+
+  function installScreenOrientationAndInternals(g, applied) {
+    // 1. `screen.orientation` (Safari 16.4+ — fixes mobile video players & games crashing on iOS 15.7!)
+    if (g.screen && !g.screen.orientation) {
+      var listeners = [];
+      var computeType = function () {
+        var w = g.innerWidth || (g.screen && g.screen.width) || 390;
+        var h = g.innerHeight || (g.screen && g.screen.height) || 844;
+        return w > h ? 'landscape-primary' : 'portrait-primary';
+      };
+      var computeAngle = function () {
+        if (typeof g.orientation === 'number') return (g.orientation + 360) % 360;
+        return computeType().indexOf('landscape') === 0 ? 90 : 0;
+      };
+      var orientationObj = {
+        get type() {
+          return computeType();
+        },
+        get angle() {
+          return computeAngle();
+        },
+        onchange: null,
+        lock: function () {
+          return Promise.resolve();
+        },
+        unlock: function () {},
+        addEventListener: function (type, fn) {
+          if (type === 'change' && typeof fn === 'function') listeners.push(fn);
+        },
+        removeEventListener: function (type, fn) {
+          if (type === 'change') {
+            listeners = listeners.filter(function (f) { return f !== fn; });
+          }
+        },
+        dispatchEvent: function (evt) {
+          if (typeof orientationObj.onchange === 'function') orientationObj.onchange(evt);
+          for (var i = 0; i < listeners.length; i++) listeners[i](evt);
+          return true;
+        }
+      };
+      if (typeof g.addEventListener === 'function') {
+        g.addEventListener('orientationchange', function () {
+          var evt = typeof g.CustomEvent === 'function' ? new g.CustomEvent('change') : { type: 'change' };
+          orientationObj.dispatchEvent(evt);
+        });
+      }
+      try {
+        Object.defineProperty(g.screen, 'orientation', {
+          configurable: true,
+          get: function () {
+            return orientationObj;
+          }
+        });
+        applied.push('screen.orientation');
+      } catch (_) {}
+    }
+
+    // 2. `HTMLElement.prototype.attachInternals` (`ElementInternals` — Safari 16.4+)
+    var HtmlProto = g.HTMLElement && g.HTMLElement.prototype;
+    if (HtmlProto && typeof HtmlProto.attachInternals !== 'function') {
+      Object.defineProperty(HtmlProto, 'attachInternals', {
+        configurable: true,
+        writable: true,
+        value: function attachInternals() {
+          var host = this;
+          var statesSet = new g.Set();
+          return {
+            get shadowRoot() {
+              return host.shadowRoot || null;
+            },
+            get form() {
+              return host.closest ? host.closest('form') : null;
+            },
+            states: statesSet,
+            setFormValue: function () {},
+            setValidity: function () {},
+            checkValidity: function () { return true; },
+            reportValidity: function () { return true; },
+            validity: { valid: true },
+            validationMessage: '',
+            willValidate: false
+          };
+        }
+      });
+      applied.push('Element.attachInternals');
+    }
+
+    // 3. Declarative `[popovertarget]` button click delegation (Safari 17.0+)
+    var doc = g.document;
+    if (doc && typeof doc.addEventListener === 'function' && !doc.__slfPopoverTargetWired) {
+      doc.__slfPopoverTargetWired = true;
+      doc.addEventListener('click', function (e) {
+        var target = e && e.target;
+        if (!target || !target.closest) return;
+        var trigger = target.closest('[popovertarget]');
+        if (!trigger || trigger.disabled) return;
+        var id = trigger.getAttribute('popovertarget');
+        if (!id || !doc.getElementById) return;
+        var popEl = doc.getElementById(id);
+        if (!popEl) return;
+        var action = (trigger.getAttribute('popovertargetaction') || 'toggle').toLowerCase();
+        if (action === 'show' && typeof popEl.showPopover === 'function') popEl.showPopover();
+        else if (action === 'hide' && typeof popEl.hidePopover === 'function') popEl.hidePopover();
+        else if (typeof popEl.togglePopover === 'function') popEl.togglePopover();
+      });
+    }
+  }
+
+  function installServiceWorkerBypassIfRequested(g, applied) {
+    if (!g.navigator || !g.navigator.serviceWorker) return;
+    var sw = g.navigator.serviceWorker;
+    try {
+      // Unregister any already-installed broken ServiceWorkers for this origin
+      if (typeof sw.getRegistrations === 'function') {
+        sw.getRegistrations().then(function (regs) {
+          if (Array.isArray(regs)) {
+            for (var i = 0; i < regs.length; i++) {
+              if (regs[i] && typeof regs[i].unregister === 'function') {
+                regs[i].unregister();
+              }
+            }
+          }
+        }).catch(function () {});
+      }
+      // Override register() so broken ES2024 ServiceWorker scripts don't brick page loads
+      sw.register = function bypassedRegister() {
+        return Promise.reject(new g.Error('ServiceWorker bypassed by SafariReborn compatibility mode'));
+      };
+      applied.push('ServiceWorkerBypass');
+    } catch (_) {}
+  }
+
+  function installUniversalWebApis(g, options, transformCssFn, applied) {
+    var list = applied || [];
+    var opts = options || {};
+    if (opts.enabled === false) return list;
+
+    if (opts.blockServiceWorker === true) {
+      installServiceWorkerBypassIfRequested(g, list);
+    }
+    if (opts.fixCss !== false) {
+      installConstructableStylesheets(g, transformCssFn, list);
+    }
+    if (opts.fixJs !== false) {
+      installStreamingAsyncIterator(g, list);
+      installSchedulerAndLocks(g, list);
+      installScreenOrientationAndInternals(g, list);
+    }
+    return list;
+  }
+
+  return {
+    installUniversalWebApis: installUniversalWebApis
+  };
+});

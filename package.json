@@ -8,5 +8,8 @@
     "build:userscript": "node scripts/build-userscript.mjs",
     "build:dylib": "node scripts/build-dylib-payload.mjs",
     "test": "node --test tests/*.test.mjs"
+  },
+  "devDependencies": {
+    "core-js-bundle": "^3.52.0"
   }
 }

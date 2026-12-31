@@ -1,0 +1,155 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { createRequire } from 'node:module';
+
+const require = createRequire(import.meta.url);
+const cssUni = require('../src/shared/css-universal.js');
+const webApis = require('../src/shared/web-apis-universal.js');
+
+test('Universal CSS compiler: resolves Tailwind v4 oklch variables inside color-mix() to exact rgba()', () => {
+  const tailwindV4Css = `
+    :root {
+      --color-blue-500: oklch(62.3% 0.214 259.815);
+      --color-brand: #007aff;
+    }
+    .btn-alpha {
+      background-color: color-mix(in oklab, var(--color-brand) 25%, transparent);
+    }
+    .badge-oklch {
+      background-color: color-mix(in oklab, var(--color-blue-500) 50%, transparent);
+      color: oklch(1 0 0);
+    }
+    .dyn-fallback {
+      border-color: color-mix(in srgb, currentColor 30%, transparent);
+    }
+  `;
+
+  const out = cssUni.downgradeModernColors(tailwindV4Css, false, false);
+  assert.doesNotMatch(out, /color-mix\(/);
+  assert.match(out, /rgba\(0,\s*122,\s*255,\s*0\.25\)/);
+  assert.match(out, /color:\s*rgb\(255,\s*255,\s*255\)/);
+  assert.match(out, /border-color:\s*currentColor/);
+});
+
+test('Universal CSS compiler: flattens native CSS Nesting (&, bare child selectors, and nested @media) while skipping flat sheets', () => {
+  const nestedCss = `
+    .card {
+      padding: 12px;
+      color: black;
+      &:hover {
+        color: blue;
+      }
+      .title {
+        font-weight: 700;
+      }
+      @media (min-width: 768px) {
+        padding: 24px;
+      }
+    }
+  `;
+
+  const flat = cssUni.flattenCssNestingIfNeeded(nestedCss, false);
+  assert.match(flat, /\.card\{padding: 12px;color: black\}/);
+  assert.match(flat, /\.card:hover\{\s*color: blue;?\s*\}/);
+  assert.match(flat, /\.card \.title\{\s*font-weight: 700;?\s*\}/);
+  assert.match(flat, /@media \(min-width: 768px\)\{\.card\{padding: 24px\}\}/);
+
+  // Already-flat CSS must return the exact same string reference untouched (zero overhead)
+  const alreadyFlat = '@media (min-width: 768px){.box{display:flex}}';
+  assert.equal(cssUni.flattenCssNestingIfNeeded(alreadyFlat, false), alreadyFlat);
+});
+
+test('Universal CSS compiler: prevents unsupported :user-invalid / :state() selectors from invalidating comma lists', () => {
+  const rule = '.btn-primary, input:user-invalid, custom-el:state(checked) { width: stretch; }';
+  const safe = cssUni.protectModernPseudoSelectors(rule);
+  assert.doesNotMatch(safe, /:user-invalid/);
+  assert.doesNotMatch(safe, /:state\(/);
+  assert.match(safe, /-webkit-fill-available/);
+});
+
+test('Universal Web APIs: polyfills Constructable Stylesheets, ReadableStream async iteration, scheduler, locks, and ServiceWorker bypass', async () => {
+  const mountedStyles = [];
+  const fakeDoc = {
+    head: {
+      appendChild(el) { mountedStyles.push(el); }
+    },
+    createElement(tag) {
+      return {
+        tagName: tag.toUpperCase(),
+        textContent: '',
+        setAttribute() {},
+        remove() {
+          const i = mountedStyles.indexOf(this);
+          if (i !== -1) mountedStyles.splice(i, 1);
+        }
+      };
+    },
+    addEventListener() {}
+  };
+
+  // Clone ReadableStream without asyncIterator to test polyfill
+  class TestReadableStream extends ReadableStream {}
+  delete TestReadableStream.prototype[Symbol.asyncIterator];
+  delete TestReadableStream.prototype.values;
+  delete TestReadableStream.from;
+
+  let unregisteredCount = 0;
+  const fakeGlobal = {
+    Symbol,
+    Set,
+    Error,
+    TypeError,
+    setTimeout,
+    clearTimeout,
+    ReadableStream: TestReadableStream,
+    HTMLElement: class FakeHTMLElement {},
+    screen: { width: 390, height: 844 },
+    navigator: {
+      serviceWorker: {
+        getRegistrations: async () => [{ unregister: () => { unregisteredCount++; } }],
+        register: async () => ({ ok: true })
+      }
+    },
+    document: fakeDoc
+  };
+
+  const applied = [];
+  webApis.installUniversalWebApis(
+    fakeGlobal,
+    { enabled: true, fixJs: true, fixCss: true, blockServiceWorker: true },
+    (raw) => raw.replace('overflow:clip', 'overflow:hidden'),
+    applied
+  );
+
+  // 1. Constructable Stylesheets + CSS transform integration
+  const sheet = new fakeGlobal.CSSStyleSheet();
+  sheet.replaceSync('.modal{overflow:clip}');
+  fakeDoc.adoptedStyleSheets = [sheet];
+  assert.equal(mountedStyles.length, 1);
+  assert.equal(mountedStyles[0].textContent, '.modal{overflow:hidden}');
+  sheet.replaceSync('.modal{display:flex}');
+  assert.equal(mountedStyles[0].textContent, '.modal{display:flex}');
+
+  // 2. ReadableStream `for await...of` (critical for streaming AI chat apps!)
+  const stream = fakeGlobal.ReadableStream.from(['Hello', ' ', 'iOS 15']);
+  let chunks = '';
+  for await (const part of stream) {
+    chunks += part;
+  }
+  assert.equal(chunks, 'Hello iOS 15');
+
+  // 3. scheduler.postTask & navigator.locks
+  const taskVal = await fakeGlobal.scheduler.postTask(() => 'scheduled-ok');
+  assert.equal(taskVal, 'scheduled-ok');
+  const lockVal = await fakeGlobal.navigator.locks.request('sync-db', async (lock) => lock.name);
+  assert.equal(lockVal, 'sync-db');
+
+  // 4. screen.orientation & attachInternals
+  assert.equal(fakeGlobal.screen.orientation.type, 'portrait-primary');
+  const el = new fakeGlobal.HTMLElement();
+  assert.equal(el.attachInternals().checkValidity(), true);
+
+  // 5. ServiceWorker bypass
+  await assert.rejects(() => fakeGlobal.navigator.serviceWorker.register('/sw.js'));
+  assert.equal(unregisteredCount, 1);
+});

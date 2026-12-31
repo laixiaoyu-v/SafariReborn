@@ -737,9 +737,38 @@
    * - Rewrites unescaped `:popover-open` pseudo-class -> `.\:popover-open` so popover polyfill rules aren't dropped on iOS 15.7
    * - Unwraps `@layer name { ... }` and `100dvh` when needed (iOS 15.0 - 15.3)
    */
+  function getCssUniversalHelper(g) {
+    if (g && g.__SafariRebornCssUniversal__) return g.__SafariRebornCssUniversal__;
+    if (typeof root !== 'undefined' && root && root.__SafariRebornCssUniversal__) {
+      return root.__SafariRebornCssUniversal__;
+    }
+    if (typeof require === 'function') {
+      try {
+        return require('./css-universal.js');
+      } catch (_) {}
+    }
+    return null;
+  }
+
   function transformCssForLegacyWebKit(cssText, caps) {
     if (typeof cssText !== 'string' || !cssText) return cssText;
     var out = cssText;
+    var cssUni = getCssUniversalHelper(typeof globalThis !== 'undefined' ? globalThis : null);
+
+    // 0. Native CSS Nesting flattening + color-mix() / oklch() / modern pseudo-selector protection
+    if (cssUni) {
+      if (caps.supportsCssNesting === false) {
+        out = cssUni.flattenCssNestingIfNeeded(out, false);
+      }
+      if (caps.supportsColorMix === false || caps.supportsOklch === false) {
+        out = cssUni.downgradeModernColors(
+          out,
+          caps.supportsColorMix !== false,
+          caps.supportsOklch !== false
+        );
+      }
+      out = cssUni.protectModernPseudoSelectors(out);
+    }
 
     // 1. Container queries fallback (missing on iOS 15.7!)
     if (!caps.supportsContainerQueries && out.indexOf('@container') !== -1) {
@@ -797,6 +826,9 @@
         supportsMediaRange: supportsMediaRange,
         supportsOverflowClip: false,
         supportsPopover: false,
+        supportsColorMix: false,
+        supportsOklch: false,
+        supportsCssNesting: false,
         supportsCascadeLayers: true,
         supportsDvh: true
       };
@@ -804,6 +836,9 @@
     var supportsContainerQueries = false;
     var supportsOverflowClip = false;
     var supportsPopover = false;
+    var supportsColorMix = false;
+    var supportsOklch = false;
+    var supportsCssNesting = false;
     var supportsDvh = false;
     var supportsCascadeLayers = false;
     try {
@@ -814,6 +849,16 @@
     } catch (_) {}
     try {
       supportsPopover = cssSupports('selector(:popover-open)');
+    } catch (_) {}
+    try {
+      supportsColorMix = cssSupports('color', 'color-mix(in srgb, red 50%, blue)');
+    } catch (_) {}
+    try {
+      supportsOklch = cssSupports('color', 'oklch(0.5 0.1 180)');
+    } catch (_) {}
+    try {
+      // Relaxed bare-tag CSS Nesting arrived in Safari 17.2 (after `:popover-open` in 17.0)
+      supportsCssNesting = supportsPopover && cssSupports('selector(&)');
     } catch (_) {}
     try {
       supportsDvh = cssSupports('height', '100dvh');
@@ -828,6 +873,9 @@
       supportsMediaRange: supportsMediaRange,
       supportsOverflowClip: supportsOverflowClip,
       supportsPopover: supportsPopover,
+      supportsColorMix: supportsColorMix,
+      supportsOklch: supportsOklch,
+      supportsCssNesting: supportsCssNesting,
       supportsCascadeLayers: supportsCascadeLayers,
       supportsDvh: supportsDvh
     };
@@ -951,6 +999,9 @@
       !caps.supportsContainerQueries ||
       !caps.supportsOverflowClip ||
       !caps.supportsPopover ||
+      !caps.supportsColorMix ||
+      !caps.supportsOklch ||
+      !caps.supportsCssNesting ||
       !caps.supportsCascadeLayers ||
       !caps.supportsDvh;
 
@@ -1219,6 +1270,7 @@
   return {
     MODERN_IOS_UA: MODERN_IOS_SAFARI_UA,
     MODERN_IOS_CHROME_UA: MODERN_IOS_CHROME_UA,
+    detectCssCapabilities: detectCssCapabilities,
     installLegacyFixes: installLegacyFixes,
     transformCssForLegacyWebKit: transformCssForLegacyWebKit
   };
