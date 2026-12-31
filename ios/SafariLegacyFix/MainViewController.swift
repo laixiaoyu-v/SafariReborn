@@ -145,8 +145,8 @@ class MainViewController: UIViewController, WKScriptMessageHandler {
           <div class="card">
             <h2>巨魔安装后启用步骤（必读）</h2>
             <ol>
-              <li>前往系统 <b>设置 → Safari 浏览器 → 扩展</b>。</li>
-              <li>找到 <b>SafariReborn</b> 并打开开关。</li>
+              <li><b>关键第一步（巨魔必做）：</b>打开 <b>TrollStore</b>，在应用列表点击 <b>SafariReborn</b>，选择 <b>Switch to "User" Registration</b>（切换为用户级注册）！系统级注册的 App 扩展会被 Safari 安全策略拦截提示“不再可用”。</li>
+              <li>前往系统 <b>设置 → Safari 浏览器 → 扩展</b>，找到 <b>SafariReborn (内核修复)</b> 并打开开关。</li>
               <li>将下方的网站权限设为 <b>“允许” (所有网站)</b>，即可在打开任何现代网页时自动补齐缺失内核特性。</li>
             </ol>
             <div class="tip">
