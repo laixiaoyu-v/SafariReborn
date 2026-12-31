@@ -49,7 +49,7 @@ function buildDylibPayloads() {
     .readFileSync(path.join(rootDir, 'src/shared/esm-rescue.js'), 'utf8')
     .trim();
   const panelCode = fs
-    .readFileSync(path.join(rootDir, 'src/userscript/panel-ui.js'), 'utf8')
+    .readFileSync(path.join(rootDir, 'src/ui/panel-ui.js'), 'utf8')
     .trim();
 
   // 1. Page World Script (`WKContentWorld.pageWorld` at `AtDocumentStart`, all frames)

@@ -94,7 +94,7 @@ test('iOS 15.7 simulation: preserves native 15.4+ methods and polyfills all 16+/
 
   const sentinelHasOwn = vm.runInContext('Object.hasOwn', ctx);
   const report = vm.runInContext(
-    '__SafariLegacyFixFactory__.installLegacyFixes(globalThis, { spoofUa: true })',
+    '__SafariLegacyFixFactory__.installLegacyFixes(globalThis, {})',
     ctx
   );
 
@@ -206,10 +206,6 @@ test('iOS 15.7 simulation: preserves native 15.4+ methods and polyfills all 16+/
   // RegExp.escape
   const escaped = vm.runInContext(`RegExp.escape('a+b.c?d[0]')`, ctx);
   assert.equal(escaped, 'a\\+b\\.c\\?d\\[0\\]');
-
-  // User-Agent spoof
-  const spoofedUa = vm.runInContext(`navigator.userAgent`, ctx);
-  assert.match(spoofedUa, /Version\/17\.6/);
 });
 
 test('iOS 15.0-15.3 fallback: polyfills Object.hasOwn, at(), findLast(), structuredClone, crypto.randomUUID', () => {

@@ -7,7 +7,7 @@ import { fileURLToPath } from 'node:url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const genDir = path.join(__dirname, '../dylib/generated');
-const panelPath = path.join(__dirname, '../src/userscript/panel-ui.js');
+const panelPath = path.join(__dirname, '../src/ui/panel-ui.js');
 
 test('Chrome dylib v2.0 payload embeds core-js-bundle, removes Safari UA spoofing UI, and produces Safari 15.7 safe JS', () => {
   const headerPath = path.join(genDir, 'SafariRebornPayload.h');

@@ -1,11 +1,10 @@
 {
-  "name": "safari-reborn",
-  "version": "1.0.0",
-  "description": "SafariReborn — TrollStore Safari Web Extension (.tipa) for modernizing iOS 15 Safari / WebKit",
+  "name": "safari-reborn-chrome-dylib",
+  "version": "2.1.0",
+  "description": "SafariReborn.dylib — Universal WebKit Modernization Tweak for Chrome iOS on iOS 15 (TrollStore + TrollFools)",
   "private": true,
   "scripts": {
-    "build:ext": "node scripts/build-extension.mjs && node scripts/build-userscript.mjs",
-    "build:userscript": "node scripts/build-userscript.mjs",
+    "build": "node scripts/build-dylib-payload.mjs",
     "build:dylib": "node scripts/build-dylib-payload.mjs",
     "test": "node --test tests/*.test.mjs"
   },

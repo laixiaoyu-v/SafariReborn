@@ -1,9 +1,5 @@
 node_modules/
 build/
 dist/
-Payload/
 dylib/generated/
-ios/*.xcodeproj/
-ios/SafariLegacyFixExtension/Resources/
-ios/SafariLegacyFix/Assets.xcassets/AppIcon.appiconset/
 .DS_Store

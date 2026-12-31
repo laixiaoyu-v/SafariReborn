@@ -29,7 +29,6 @@ jobs:
         run: |
           npm ci
           npm run build:dylib
-          npm run build:ext
           npm test
 
       - name: Install ldid
@@ -79,13 +78,14 @@ jobs:
         with:
           name: "SafariReborn.dylib Universal Engine for Chrome iOS (${{ github.ref_name }})"
           body: |
-            ### SafariReborn.dylib v2.0 — Chrome 浏览器专用全量通用版巨魔插件 (TrollFools)
+            ### SafariReborn.dylib — Chrome 浏览器专用全量通用版巨魔插件 (TrollFools)
             - **适用环境**：iOS 15.0 – 15.8（免越狱 TrollStore + TrollFools）
-            - **升级方式**：下载下方最新的 **`SafariReborn.dylib`** → 打开 **TrollFools** → 进入 **Chrome** 先将旧版解绑（Eject）或直接重新注入新版 `SafariReborn.dylib` 即可自动对全部打开的网页生效。
-            - **v2.0 全量通用引擎亮点**：
+            - **安装 / 升级方式**：下载下方最新的 **`SafariReborn.dylib`** → 打开 **TrollFools** → 进入 **Chrome**（如已注入旧版先点 Eject 解绑撤出）→ 点击 **Inject（注入）** 选择 `SafariReborn.dylib` 即可自动对全部打开的网页生效。
+            - **核心特性总览**：
               1. **内置完整工业级 `core-js` 标准库**：一次性覆盖 ES2015–ES2025/ESNext 全部 400+ 个标准 JS 内置方法与最新提案。
-              2. **补齐现代浏览器 DOM / Web API**：完整支持 `new CSSStyleSheet()` / `adoptedStyleSheets`（Web Components 动态样式）、`ReadableStream` `for await...of`（流式 AI 对话应用）、`Element.checkVisibility`、完整 `Popover API`、`requestSubmit`、`scheduler.postTask / yield`、`navigator.locks`、`screen.orientation`、`attachInternals`。
-              3. **全语法通用 CSS 降级编译器**：实时转换外链与内联样式中的 `@media` 范围比较语法、`@container`、`color-mix()` 与 `oklch()`/`oklab()`（支持自动解析 Tailwind CSS v4 自定义颜色变量并精确换算为 `rgba()`）、原生 CSS Nesting 嵌套语法展平、以及 iOS 17/18 新伪类防连坐保护。
-              4. **全站通用 JS 新语法自动急救**：不再局限于 `importmap` 站点，任意 Vite / Next.js / Nuxt / Webpack 网站遇到 `class static {}` 或正则后行断言 `(?<=...)` 抛 `SyntaxError` 时自动重编译恢复，并在 `⚙` 面板提供「强制深度转译此网站全部 JS」与「拦截故障 ServiceWorker」兜底开关（已按 Chrome 场景移除多余的 Safari UA 伪装项）。
+              2. **全网通用 AVIF 图片兼容（CDN 零延迟转 WebP + 嵌入式 WebAssembly `libavif` 软解码）**：解决 iOS 15 系统缺失 AVIF 图像解码器导致的现代网站图片全破损/空白问题。
+              3. **现代浏览器 DOM / Web API 补齐**：支持 `new CSSStyleSheet()` / `adoptedStyleSheets`、`ReadableStream` `for await...of`、`Element.checkVisibility`、`Popover API`、`requestSubmit`、`scheduler.postTask / yield`、`navigator.locks`、`screen.orientation`、`attachInternals`。
+              4. **全语法通用 CSS 降级编译器**：实时转换外链与内联样式中的 `@media` 范围比较语法、`@container`、`color-mix()`、`oklch()`/`oklab()`（支持自动解析 Tailwind CSS v4 自定义颜色变量换算 `rgba()`）、原生 CSS Nesting 嵌套展平、以及新伪类防连坐保护。
+              5. **全站通用 JS 新语法自动急救**：任意 Vite / Next.js / Nuxt / Webpack / ImportMap 网站遇到 `class static {}` 或正则后行断言 `(?<=...)` 抛 `SyntaxError` 时自动重编译恢复，并提供单站「强制深度转译」与「拦截故障 ServiceWorker」开关。
           files: |
             dist/SafariReborn.dylib

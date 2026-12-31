@@ -1,11 +1,9 @@
 /**
- * In-page Shadow DOM Control Panel & White-Screen Rescue Pill for Userscript mode
- * - Zero visual footprint during normal browsing
- * - Summonable anytime via:
- *   1) 3-finger tap anywhere on the page (iOS Safari gesture friendly)
- *   2) Visiting any URL with `#slf-panel` hash
- *   3) Tapping the bottom rescue pill that automatically appears only if an uncaught error occurs on a blank/broken page
- *   4) Calling `window.__SafariReborn__.openPanel()`
+ * SafariReborn - In-page Shadow DOM Control Panel & Script Error Rescue Pill (`src/ui/panel-ui.js`)
+ * Summonable anytime via:
+ *   1) Tapping the semi-transparent floating `⚙` button in the bottom-right corner
+ *   2) Double-tapping the bottom-right corner of the screen (when floating button is hidden)
+ *   3) Appending `#slf-panel` to any URL
  */
 (function (root, factory) {
   if (typeof module === 'object' && module.exports) {
