@@ -50,7 +50,7 @@
       hostEl = doc.createElement('div');
       hostEl.id = '__safari_reborn_ui__';
       hostEl.style.cssText =
-        'position:fixed;top:0;left:0;right:0;bottom:0;z-index:2147483647;pointer-events:none;display:block;margin:0;padding:0;border:0;';
+        'position:fixed;top:0;left:0;width:0;height:0;overflow:visible;z-index:2147483647;pointer-events:none;display:block;margin:0;padding:0;border:0;';
       shadow = hostEl.attachShadow ? hostEl.attachShadow({ mode: 'open' }) : hostEl;
 
       var style = doc.createElement('style');

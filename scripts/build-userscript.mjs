@@ -5,7 +5,7 @@ import { fileURLToPath } from 'node:url';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const rootDir = path.resolve(__dirname, '..');
 
-const VERSION = '1.2.0';
+const VERSION = '1.3.0';
 const REPO_RAW_BASE = 'https://raw.githubusercontent.com/laixiaoyu-v/SafariReborn/main/userscript';
 
 const METADATA_BLOCK = `// ==UserScript==
@@ -35,6 +35,9 @@ function buildUserscript() {
 
   const coreCode = stripCommonJsExportWrapper(
     fs.readFileSync(path.join(rootDir, 'src/shared/polyfills-core.js'), 'utf8')
+  );
+  const esmRescueCode = stripCommonJsExportWrapper(
+    fs.readFileSync(path.join(rootDir, 'src/shared/esm-rescue.js'), 'utf8')
   );
   const panelCode = stripCommonJsExportWrapper(
     fs.readFileSync(path.join(rootDir, 'src/userscript/panel-ui.js'), 'utf8')
@@ -75,13 +78,20 @@ function buildUserscript() {
   // --- 1. Core Polyfills & CSS/Viewport Engine ---
 ${coreCode}
 
-  // --- 2. Shadow DOM Control Sheet & Rescue Pill ---
+  // --- 2. ES Module + ImportMap + static{} + Lookbehind + Interactive DOM Rescue ---
+${esmRescueCode}
+
+  // --- 3. Shadow DOM Control Sheet & Rescue Pill ---
 ${panelCode}
 
   var factory = pageGlobal.__SafariLegacyFixFactory__;
   var report = factory
     ? factory.installLegacyFixes(pageGlobal, siteCfg)
     : { installed: false, applied: [], errors: [] };
+
+  if (siteCfg.enabled && siteCfg.fixJs !== false && pageGlobal.__SafariRebornEsmRescue__) {
+    pageGlobal.__SafariRebornEsmRescue__.bootEsmRescueIfNeeded(pageGlobal, report);
+  }
 
   // Dual-world insurance: if the Userscript manager ran us in an isolated content-script world
   // (e.g. Stay default mode or strict-CSP auto fallback), also inject synchronously into page MAIN world!

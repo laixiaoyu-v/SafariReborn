@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         SafariReborn (iOS 15 Safari 内核修复)
 // @namespace    https://github.com/laixiaoyu-v/SafariReborn
-// @version      1.2.0
+// @version      1.3.0
 // @description  免越狱修复 iOS 15 (15.0-15.8) Safari 内核老旧导致的现代网页白屏、ES2023-2025 API 缺失、@container 失效、软键盘收起错位与版本过低拦截（双指轻点或右下角小扳手呼出面板）
 // @author       SafariReborn
 // @match        http://*/*
@@ -1256,7 +1256,1157 @@
   };
 });
 
-  // --- 2. Shadow DOM Control Sheet & Rescue Pill ---
+  // --- 2. ES Module + ImportMap + static{} + Lookbehind + Interactive DOM Rescue ---
+/**
+ * SafariReborn - ES Module & Safari 16.4+ Syntax Rescue Loader (`esm-rescue.js`)
+ *
+ * Why modern sites (e.g. GitHub, modern React/Rspack/Vite apps) have dead buttons on iOS 15.7:
+ * 1. `<script type="importmap">` is ignored completely before Safari 16.4 -> bare imports (`import "react"`) fail immediately!
+ * 2. `class X { static { ... } }` (ES2022 class static initialization blocks) throws a parse-time `SyntaxError` before Safari 16.4!
+ * 3. Lookbehind regexes `(?<=...)` / `(?<!...)` throw parse-time or runtime `SyntaxError` before Safari 16.4!
+ * 4. Strict CSP (`script-src` without `'unsafe-inline'`) blocks page-world polyfills, whereas Safari extension isolated
+ *    content-script worlds CAN execute `new Function(...)` exempt from the page's CSP while sharing full DOM & events!
+ */
+(function (root, factory) {
+  if (typeof module === 'object' && module.exports) {
+    module.exports = factory();
+  } else {
+    root.__SafariRebornEsmRescue__ = factory();
+  }
+})(typeof globalThis !== 'undefined' ? globalThis : window, function () {
+  'use strict';
+
+  function supportsNativeImportMapAndStaticBlocks() {
+    var hasStaticBlock = false;
+    try {
+      // eslint-disable-next-line no-new-func
+      new Function('return class { static {} }')();
+      hasStaticBlock = true;
+    } catch (_) {
+      hasStaticBlock = false;
+    }
+    var hasImportMap =
+      typeof HTMLScriptElement !== 'undefined' &&
+      typeof HTMLScriptElement.supports === 'function' &&
+      HTMLScriptElement.supports('importmap');
+    return hasStaticBlock && hasImportMap;
+  }
+
+  /**
+   * Strips lookbehind assertions `(?<=...)` / `(?<!...)` inside a regex pattern string
+   * so Safari < 16.4 does not throw a fatal `SyntaxError: Invalid regular expression`.
+   */
+  function sanitizeLookbehindPattern(pattern) {
+    if (typeof pattern !== 'string' || pattern.indexOf('(?<') === -1) return pattern;
+    var out = '';
+    var i = 0;
+    var len = pattern.length;
+    var inCharClass = false;
+
+    while (i < len) {
+      var ch = pattern[i];
+      if (ch === '\\') {
+        out += pattern.slice(i, i + 2);
+        i += 2;
+        continue;
+      }
+      if (ch === '[') {
+        inCharClass = true;
+        out += ch;
+        i++;
+        continue;
+      }
+      if (ch === ']' && inCharClass) {
+        inCharClass = false;
+        out += ch;
+        i++;
+        continue;
+      }
+      if (
+        !inCharClass &&
+        ch === '(' &&
+        pattern[i + 1] === '?' &&
+        pattern[i + 2] === '<' &&
+        (pattern[i + 3] === '=' || pattern[i + 3] === '!')
+      ) {
+        var isPositive = pattern[i + 3] === '=';
+        var depth = 1;
+        var j = i + 4;
+        var innerClass = false;
+        while (j < len && depth > 0) {
+          var cj = pattern[j];
+          if (cj === '\\') {
+            j += 2;
+            continue;
+          }
+          if (cj === '[') innerClass = true;
+          else if (cj === ']' && innerClass) innerClass = false;
+          else if (!innerClass) {
+            if (cj === '(') depth++;
+            else if (cj === ')') depth--;
+          }
+          j++;
+        }
+        // For positive lookbehind `(?<=...)` drop assertion to zero-width match;
+        // for negative lookbehind `(?<!...)` keep safe zero-width match (or impossible match only if standalone)
+        out += isPositive ? '' : '';
+        i = j;
+        continue;
+      }
+      out += ch;
+      i++;
+    }
+    return out;
+  }
+
+  /**
+   * Wraps `globalObj.RegExp` so runtime `new RegExp("(?<!foo)bar")` calls (like GitHub's bot UA detector)
+   * never crash with `SyntaxError` on Safari 15.x.
+   */
+  function installSafeRegExpWrapper(g) {
+    var NativeRegExp = g.RegExp;
+    if (!NativeRegExp || NativeRegExp.__slfWrapped) return false;
+    var supportsLookbehind = false;
+    try {
+      new NativeRegExp('(?<=a)b');
+      supportsLookbehind = true;
+    } catch (_) {}
+    if (supportsLookbehind) return false;
+
+    function SafeRegExp(pattern, flags) {
+      var isNew = this instanceof SafeRegExp;
+      try {
+        return isNew
+          ? flags !== undefined
+            ? new NativeRegExp(pattern, flags)
+            : new NativeRegExp(pattern)
+          : flags !== undefined
+          ? NativeRegExp(pattern, flags)
+          : NativeRegExp(pattern);
+      } catch (err) {
+        if (typeof pattern === 'string' && pattern.indexOf('(?<') !== -1) {
+          var cleaned = sanitizeLookbehindPattern(pattern);
+          return isNew
+            ? flags !== undefined
+              ? new NativeRegExp(cleaned, flags)
+              : new NativeRegExp(cleaned)
+            : flags !== undefined
+            ? NativeRegExp(cleaned, flags)
+            : NativeRegExp(cleaned);
+        }
+        throw err;
+      }
+    }
+    SafeRegExp.prototype = NativeRegExp.prototype;
+    SafeRegExp.__slfWrapped = true;
+    try {
+      Object.setPrototypeOf(SafeRegExp, NativeRegExp);
+    } catch (_) {}
+    if (NativeRegExp.escape) SafeRegExp.escape = NativeRegExp.escape;
+    g.RegExp = SafeRegExp;
+    return true;
+  }
+
+  /**
+   * Install missing interactive DOM APIs used by GitHub Primer React & modern web apps on iOS 15.7:
+   * - `Element.prototype.checkVisibility` (Safari 17.4+ -> used by focus traps, menus, dialogs!)
+   * - `HTMLElement.prototype.showPopover / hidePopover / togglePopover` (Safari 17.0+ -> dropdowns & tooltips!)
+   * - `HTMLDialogElement` (`showModal` / `show` / `close`) (Safari 15.4+, fallback for 15.0-15.3)
+   * - `HTMLFormElement.prototype.requestSubmit` (Safari 16.0+ -> form buttons!)
+   */
+  function installInteractiveDomPolyfills(g, applied) {
+    var ElProto = g.Element && g.Element.prototype;
+    var HtmlElProto = g.HTMLElement && g.HTMLElement.prototype;
+    var FormProto = g.HTMLFormElement && g.HTMLFormElement.prototype;
+
+    // 1. Element.prototype.checkVisibility (Safari 17.4+ — HUGE cause of dead menus/buttons in Primer React!)
+    if (ElProto && typeof ElProto.checkVisibility !== 'function') {
+      Object.defineProperty(ElProto, 'checkVisibility', {
+        configurable: true,
+        writable: true,
+        enumerable: false,
+        value: function checkVisibility(options) {
+          if (!this.isConnected) return false;
+          var style = g.getComputedStyle ? g.getComputedStyle(this) : null;
+          if (style) {
+            if (style.display === 'none') return false;
+            if (options && options.checkVisibilityCSS && style.visibility !== 'visible') return false;
+            if (options && options.visibilityProperty && style.visibility !== 'visible') return false;
+            if (options && (options.checkOpacity || options.opacityProperty) && parseFloat(style.opacity) === 0) {
+              return false;
+            }
+          }
+          var rect = this.getBoundingClientRect ? this.getBoundingClientRect() : null;
+          if (rect && rect.width === 0 && rect.height === 0 && style && style.display === 'contents') {
+            return true;
+          }
+          return Boolean(this.offsetWidth || this.offsetHeight || (rect && (rect.width > 0 || rect.height > 0)));
+        }
+      });
+      if (applied) applied.push('Element.checkVisibility');
+    }
+
+    // 1b. Isolated-world Web Components (`customElements.define`) fallback!
+    // In WebKit isolated content-script worlds (such as `Userscripts` CSP fallback on GitHub),
+    // native `customElements.define` either throws or cannot upgrade main-world DOM elements.
+    // Whenever native `customElements.define` fails or leaves existing `<tag-name>` un-upgraded,
+    // we prototype-upgrade existing & future matching DOM nodes and invoke `connectedCallback()`!
+    if (g.customElements && g.document) {
+      var ce = g.customElements;
+      if (!ce.__slfPatched) {
+        ce.__slfPatched = true;
+        var origDefine = typeof ce.define === 'function' ? ce.define.bind(ce) : null;
+        var origGet = typeof ce.get === 'function' ? ce.get.bind(ce) : null;
+        var origWhenDefined = typeof ce.whenDefined === 'function' ? ce.whenDefined.bind(ce) : null;
+
+        // Intercept `HTMLElement` super() call so upgrading an existing DOM node initializes
+        // ALL ES2022 class fields and private `#fields` (critical for GitHub `<react-app>` & `<react-partial>`)!
+        var NativeHTMLElement = g.HTMLElement;
+        var activeUpgradeNode = null;
+        if (typeof NativeHTMLElement === 'function' && typeof g.Reflect === 'object' && g.Reflect.construct) {
+          try {
+            var ShimmedHTMLElement = function HTMLElement() {
+              if (activeUpgradeNode) {
+                var targetNode = activeUpgradeNode;
+                activeUpgradeNode = null;
+                Object.setPrototypeOf(targetNode, new.target.prototype);
+                return targetNode;
+              }
+              return g.Reflect.construct(NativeHTMLElement, arguments, new.target);
+            };
+            ShimmedHTMLElement.prototype = NativeHTMLElement.prototype;
+            Object.setPrototypeOf(ShimmedHTMLElement, NativeHTMLElement);
+            NativeHTMLElement.prototype.constructor = ShimmedHTMLElement;
+            g.HTMLElement = ShimmedHTMLElement;
+          } catch (_) {}
+        }
+
+        var fallbackDefs = Object.create(null);
+        var fallbackResolvers = Object.create(null);
+        var observerStarted = false;
+
+        var upgradeSingleNode = function (node, Ctor) {
+          if (!node || node.__slfCeUpgraded || node instanceof Ctor) return;
+          node.__slfCeUpgraded = true;
+          try {
+            activeUpgradeNode = node;
+            // Calling `new Ctor()` runs `super()` -> `ShimmedHTMLElement` returns `node` ->
+            // JS engine stamps all `#private` fields and instance properties directly onto `node`!
+            new Ctor();
+          } catch (_) {
+            activeUpgradeNode = null;
+            try {
+              Object.setPrototypeOf(node, Ctor.prototype);
+            } catch (_e) {
+              return;
+            }
+          } finally {
+            activeUpgradeNode = null;
+          }
+          try {
+            var obsAttrs = Ctor.observedAttributes;
+            if (Array.isArray(obsAttrs) && typeof node.attributeChangedCallback === 'function') {
+              for (var a = 0; a < obsAttrs.length; a++) {
+                var attrName = obsAttrs[a];
+                if (node.hasAttribute && node.hasAttribute(attrName)) {
+                  node.attributeChangedCallback(attrName, null, node.getAttribute(attrName));
+                }
+              }
+            }
+          } catch (_) {}
+          if (node.isConnected && typeof node.connectedCallback === 'function') {
+            try {
+              node.connectedCallback();
+            } catch (err) {
+              if (g.console && g.console.error) g.console.error('[SLF CustomElement]', err);
+            }
+          }
+        };
+
+        var upgradeMatchingInSubtree = function (rootNode, tagName, Ctor) {
+          if (!rootNode) return;
+          if (rootNode.nodeType === 1 && rootNode.tagName && rootNode.tagName.toLowerCase() === tagName) {
+            upgradeSingleNode(rootNode, Ctor);
+          }
+          if (rootNode.querySelectorAll) {
+            var list = rootNode.querySelectorAll(tagName);
+            for (var i = 0; i < list.length; i++) {
+              upgradeSingleNode(list[i], Ctor);
+            }
+          }
+        };
+
+        var ensureCeMutationObserver = function () {
+          if (observerStarted || typeof g.MutationObserver !== 'function' || !g.document.documentElement) return;
+          observerStarted = true;
+          var mo = new g.MutationObserver(function (mutations) {
+            var names = Object.keys(fallbackDefs);
+            if (!names.length) return;
+            for (var i = 0; i < mutations.length; i++) {
+              var added = mutations[i].addedNodes;
+              if (!added) continue;
+              for (var j = 0; j < added.length; j++) {
+                var n = added[j];
+                if (!n || n.nodeType !== 1) continue;
+                var low = n.tagName ? n.tagName.toLowerCase() : '';
+                if (fallbackDefs[low]) upgradeSingleNode(n, fallbackDefs[low]);
+                if (n.querySelectorAll) {
+                  for (var k = 0; k < names.length; k++) {
+                    var tName = names[k];
+                    var inner = n.querySelectorAll(tName);
+                    for (var m = 0; m < inner.length; m++) {
+                      upgradeSingleNode(inner[m], fallbackDefs[tName]);
+                    }
+                  }
+                }
+              }
+            }
+          });
+          mo.observe(g.document.documentElement, { childList: true, subtree: true });
+        };
+
+        ce.define = function define(name, Ctor, options) {
+          var tagName = String(name).toLowerCase();
+          var nativeSucceeded = false;
+          if (origDefine) {
+            try {
+              origDefine(tagName, Ctor, options);
+              // Check if an existing connected element in DOM actually upgraded to `instanceof Ctor`
+              var probe = g.document.querySelector ? g.document.querySelector(tagName) : null;
+              if (!probe || probe instanceof Ctor) {
+                nativeSucceeded = true;
+              }
+            } catch (_) {
+              nativeSucceeded = false;
+            }
+          }
+          if (!nativeSucceeded) {
+            fallbackDefs[tagName] = Ctor;
+            ensureCeMutationObserver();
+            upgradeMatchingInSubtree(g.document, tagName, Ctor);
+            if (fallbackResolvers[tagName]) {
+              for (var r = 0; r < fallbackResolvers[tagName].length; r++) {
+                fallbackResolvers[tagName][r](Ctor);
+              }
+              delete fallbackResolvers[tagName];
+            }
+          }
+        };
+
+        ce.get = function get(name) {
+          var tagName = String(name).toLowerCase();
+          if (fallbackDefs[tagName]) return fallbackDefs[tagName];
+          return origGet ? origGet(tagName) : undefined;
+        };
+
+        ce.whenDefined = function whenDefined(name) {
+          var tagName = String(name).toLowerCase();
+          if (fallbackDefs[tagName]) return Promise.resolve(fallbackDefs[tagName]);
+          if (origGet) {
+            try {
+              var existing = origGet(tagName);
+              if (existing) return Promise.resolve(existing);
+            } catch (_) {}
+          }
+          return new Promise(function (resolve) {
+            if (!fallbackResolvers[tagName]) fallbackResolvers[tagName] = [];
+            fallbackResolvers[tagName].push(resolve);
+            if (origWhenDefined) {
+              origWhenDefined(tagName).then(resolve, function () {});
+            }
+          });
+        };
+      }
+    }
+
+    // 2. Popover API (`showPopover`, `hidePopover`, `togglePopover` — Safari 17.0+)
+    if (HtmlElProto && typeof HtmlElProto.showPopover !== 'function') {
+      var dispatchToggle = function (el, oldState, newState) {
+        try {
+          if (typeof g.CustomEvent === 'function') {
+            var evt = new g.CustomEvent('toggle', { bubbles: false });
+            evt.oldState = oldState;
+            evt.newState = newState;
+            el.dispatchEvent(evt);
+          }
+        } catch (_) {}
+      };
+
+      Object.defineProperty(HtmlElProto, 'showPopover', {
+        configurable: true,
+        writable: true,
+        enumerable: false,
+        value: function showPopover() {
+          var wasOpen = this.classList && this.classList.contains(':popover-open');
+          if (this.classList) this.classList.add(':popover-open');
+          this.setAttribute('data-slf-popover-open', '1');
+          if (!wasOpen) dispatchToggle(this, 'closed', 'open');
+        }
+      });
+
+      Object.defineProperty(HtmlElProto, 'hidePopover', {
+        configurable: true,
+        writable: true,
+        enumerable: false,
+        value: function hidePopover() {
+          var wasOpen = this.classList && this.classList.contains(':popover-open');
+          if (this.classList) this.classList.remove(':popover-open');
+          this.removeAttribute('data-slf-popover-open');
+          if (wasOpen) dispatchToggle(this, 'open', 'closed');
+        }
+      });
+
+      Object.defineProperty(HtmlElProto, 'togglePopover', {
+        configurable: true,
+        writable: true,
+        enumerable: false,
+        value: function togglePopover(force) {
+          var isOpen = this.classList && this.classList.contains(':popover-open');
+          var next = typeof force === 'boolean' ? force : !isOpen;
+          if (next) this.showPopover();
+          else this.hidePopover();
+          return next;
+        }
+      });
+
+      if (!('popover' in HtmlElProto)) {
+        Object.defineProperty(HtmlElProto, 'popover', {
+          configurable: true,
+          get: function () {
+            return this.getAttribute('popover');
+          },
+          set: function (v) {
+            if (v === null || v === undefined) this.removeAttribute('popover');
+            else this.setAttribute('popover', String(v));
+          }
+        });
+      }
+
+      // Patch `Element.prototype.matches` & `querySelector` / `querySelectorAll` for `:popover-open`!
+      if (ElProto && typeof ElProto.matches === 'function') {
+        var origMatches = ElProto.matches;
+        ElProto.matches = function matches(sel) {
+          var s = typeof sel === 'string' && sel.indexOf(':popover-open') !== -1
+            ? sel.replace(/(^|[^\\]):popover-open\b/g, '$1.\\:popover-open')
+            : sel;
+          return origMatches.call(this, s);
+        };
+      }
+      if (ElProto && typeof ElProto.closest === 'function') {
+        var origClosest = ElProto.closest;
+        ElProto.closest = function closest(sel) {
+          var s = typeof sel === 'string' && sel.indexOf(':popover-open') !== -1
+            ? sel.replace(/(^|[^\\]):popover-open\b/g, '$1.\\:popover-open')
+            : sel;
+          return origClosest.call(this, s);
+        };
+      }
+
+      // Auto-dismiss `popover="auto"` elements on outside click or Escape key
+      if (g.document && typeof g.document.addEventListener === 'function') {
+        g.document.addEventListener(
+          'click',
+          function (e) {
+            var openPopovers = g.document.querySelectorAll
+              ? g.document.querySelectorAll('[data-slf-popover-open="1"]')
+              : [];
+            for (var pIdx = 0; pIdx < openPopovers.length; pIdx++) {
+              var pop = openPopovers[pIdx];
+              var mode = (pop.getAttribute('popover') || 'auto').toLowerCase();
+              if (mode === 'manual') continue;
+              if (e.target && (pop === e.target || (pop.contains && pop.contains(e.target)))) continue;
+              if (typeof pop.hidePopover === 'function') pop.hidePopover();
+            }
+          },
+          true
+        );
+      }
+      if (applied) applied.push('PopoverAPI');
+    }
+
+    // 3. HTMLFormElement.prototype.requestSubmit (Safari 16.0+ — used by React 19 & GitHub buttons!)
+    if (FormProto && typeof FormProto.requestSubmit !== 'function') {
+      Object.defineProperty(FormProto, 'requestSubmit', {
+        configurable: true,
+        writable: true,
+        enumerable: false,
+        value: function requestSubmit(submitter) {
+          if (submitter) {
+            if (typeof submitter.click === 'function') {
+              submitter.click();
+              return;
+            }
+          }
+          var ev = g.document.createEvent('Event');
+          ev.initEvent('submit', true, true);
+          if (this.dispatchEvent(ev)) {
+            this.submit();
+          }
+        }
+      });
+      if (applied) applied.push('Form.requestSubmit');
+    }
+  }
+
+  /**
+   * Fast lexical JS scanner & transformer for Safari < 16.4:
+   * 1. Converts ES2022 `static { ... }` class initialization blocks -> `static #_slf0 = (() => { ... })();`
+   *    (Safari 15.0+ natively supports private static fields `#x` and `this` inside static field initializers refers to the Class!)
+   * 2. Sanitizes regex literals `/...(?<!foo).../flags` containing lookbehinds so Safari 15 doesn't fail at parse time
+   * 3. Converts top-level ES Module `import` / `export` statements & dynamic `import(...)` into async CJS-like runner calls
+   */
+  function transformModernJsModule(source) {
+    var code = source;
+
+    // Pass 1: Transform `static { ... }` blocks and lookbehind regex literals with a string/comment/template-aware scanner
+    code = rewriteSyntaxTokens(code);
+
+    // Pass 2: Transform top-level ES module `import` / `export` and dynamic `import(`
+    code = rewriteEsmSyntax(code);
+
+    return code;
+  }
+
+  function isRegexAllowedAfter(prevSigChar, prevWord) {
+    if (!prevSigChar) return true;
+    if ('([{,;:?=!&|+-*%^~<>'.indexOf(prevSigChar) !== -1) return true;
+    if (
+      prevWord === 'return' ||
+      prevWord === 'throw' ||
+      prevWord === 'case' ||
+      prevWord === 'typeof' ||
+      prevWord === 'void' ||
+      prevWord === 'delete' ||
+      prevWord === 'in' ||
+      prevWord === 'of' ||
+      prevWord === 'instanceof' ||
+      prevWord === 'new' ||
+      prevWord === 'yield' ||
+      prevWord === 'await'
+    ) {
+      return true;
+    }
+    return false;
+  }
+
+  function isIdentChar(ch) {
+    if (!ch) return false;
+    var c = ch.charCodeAt(0);
+    return (
+      (c >= 65 && c <= 90) ||
+      (c >= 97 && c <= 122) ||
+      (c >= 48 && c <= 57) ||
+      c === 95 ||
+      c === 36
+    );
+  }
+
+  function rewriteSyntaxTokens(src) {
+    var hasStaticHint = src.indexOf('static') !== -1;
+    var hasLookbehindHint = src.indexOf('(?<') !== -1;
+    if (!hasStaticHint && !hasLookbehindHint) return src;
+
+    var len = src.length;
+    var out = [];
+    var lastFlush = 0;
+    var i = 0;
+    var prevSigChar = '';
+    var prevWord = '';
+    var staticCounter = 0;
+    var templateBraceStack = [];
+
+    while (i < len) {
+      var ch = src[i];
+
+      // Whitespace
+      if (ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r') {
+        i++;
+        continue;
+      }
+
+      // Line comment
+      if (ch === '/' && src[i + 1] === '/') {
+        i += 2;
+        while (i < len && src[i] !== '\n' && src[i] !== '\r') i++;
+        continue;
+      }
+
+      // Block comment
+      if (ch === '/' && src[i + 1] === '*') {
+        i += 2;
+        while (i < len && !(src[i] === '*' && src[i + 1] === '/')) i++;
+        i += 2;
+        continue;
+      }
+
+      // String literal
+      if (ch === '"' || ch === "'") {
+        var quote = ch;
+        i++;
+        while (i < len) {
+          if (src[i] === '\\') {
+            i += 2;
+            continue;
+          }
+          if (src[i] === quote) {
+            i++;
+            break;
+          }
+          i++;
+        }
+        prevSigChar = quote;
+        prevWord = '';
+        continue;
+      }
+
+      // Template literal start or resume
+      if (ch === '`' || (ch === '}' && templateBraceStack.length > 0 && templateBraceStack[templateBraceStack.length - 1] === 0)) {
+        if (ch === '}') templateBraceStack.pop();
+        i++;
+        while (i < len) {
+          if (src[i] === '\\') {
+            i += 2;
+            continue;
+          }
+          if (src[i] === '$' && src[i + 1] === '{') {
+            templateBraceStack.push(0);
+            i += 2;
+            prevSigChar = '{';
+            prevWord = '';
+            break;
+          }
+          if (src[i] === '`') {
+            i++;
+            prevSigChar = '`';
+            prevWord = '';
+            break;
+          }
+          i++;
+        }
+        continue;
+      }
+
+      if (templateBraceStack.length > 0) {
+        if (ch === '{') templateBraceStack[templateBraceStack.length - 1]++;
+        else if (ch === '}') templateBraceStack[templateBraceStack.length - 1]--;
+      }
+
+      // Regex literal
+      if (ch === '/' && src[i + 1] !== '/' && src[i + 1] !== '*' && isRegexAllowedAfter(prevSigChar, prevWord)) {
+        var regStart = i;
+        i++;
+        var inClass = false;
+        var validRegex = false;
+        while (i < len) {
+          var rc = src[i];
+          if (rc === '\\') {
+            i += 2;
+            continue;
+          }
+          if (rc === '\n' || rc === '\r') break;
+          if (rc === '[') inClass = true;
+          else if (rc === ']' && inClass) inClass = false;
+          else if (rc === '/' && !inClass) {
+            validRegex = true;
+            i++;
+            break;
+          }
+          i++;
+        }
+        if (validRegex) {
+          var patEnd = i - 1;
+          while (i < len && isIdentChar(src[i])) i++;
+          var rawPattern = src.slice(regStart + 1, patEnd);
+          if (hasLookbehindHint && rawPattern.indexOf('(?<') !== -1) {
+            var cleanedPat = sanitizeLookbehindPattern(rawPattern);
+            out.push(src.slice(lastFlush, regStart + 1));
+            out.push(cleanedPat || '(?:)');
+            lastFlush = patEnd;
+          }
+          prevSigChar = '/';
+          prevWord = '';
+          continue;
+        } else {
+          i = regStart + 1;
+          prevSigChar = '/';
+          prevWord = '';
+          continue;
+        }
+      }
+
+      // Identifier / keyword
+      if (isIdentChar(ch)) {
+        var wStart = i;
+        i++;
+        while (i < len && isIdentChar(src[i])) i++;
+        var word = src.slice(wStart, i);
+
+        // Check for `static {` class initialization block!
+        // Make sure `static` wasn't preceded by `.` (e.g. `obj.static`)
+        if (hasStaticHint && word === 'static' && prevSigChar !== '.') {
+          var k = i;
+          while (k < len && (src[k] === ' ' || src[k] === '\t' || src[k] === '\n' || src[k] === '\r')) k++;
+          if (src[k] === '{') {
+            // Replace `static {` with `static _slf_sbN = (() => {` and matching `}` with `})();`!
+            var matchClose = findMatchingCloseBrace(src, k);
+            if (matchClose !== -1) {
+              var innerBody = src.slice(k + 1, matchClose);
+              // Recursively transform innerBody in case of nested `class extends w { static { ... } }` (GitHub actually has nested static blocks!)
+              var transformedInner = rewriteSyntaxTokens(innerBody);
+              var fieldName = '_slf_sb' + (++staticCounter);
+              out.push(src.slice(lastFlush, wStart));
+              out.push('static ' + fieldName + '=(()=>{');
+              out.push(transformedInner);
+              out.push('})();');
+              i = matchClose + 1;
+              lastFlush = i;
+              prevSigChar = ';';
+              prevWord = '';
+              continue;
+            }
+          }
+        }
+
+        prevWord = word;
+        prevSigChar = word[word.length - 1];
+        continue;
+      }
+
+      prevSigChar = ch;
+      prevWord = '';
+      i++;
+    }
+
+    if (lastFlush === 0) return src;
+    out.push(src.slice(lastFlush));
+    return out.join('');
+  }
+
+  function findMatchingCloseBrace(src, openPos) {
+    var len = src.length;
+    var depth = 1;
+    var i = openPos + 1;
+    var prevSig = '{';
+    var prevWord = '';
+
+    while (i < len && depth > 0) {
+      var ch = src[i];
+      if (ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r') {
+        i++;
+        continue;
+      }
+      if (ch === '/' && src[i + 1] === '/') {
+        i += 2;
+        while (i < len && src[i] !== '\n' && src[i] !== '\r') i++;
+        continue;
+      }
+      if (ch === '/' && src[i + 1] === '*') {
+        i += 2;
+        while (i < len && !(src[i] === '*' && src[i + 1] === '/')) i++;
+        i += 2;
+        continue;
+      }
+      if (ch === '"' || ch === "'" || ch === '`') {
+        var q = ch;
+        i++;
+        while (i < len) {
+          if (src[i] === '\\') {
+            i += 2;
+            continue;
+          }
+          if (q === '`' && src[i] === '$' && src[i + 1] === '{') {
+            depth++;
+            i += 2;
+            break;
+          }
+          if (src[i] === q) {
+            i++;
+            break;
+          }
+          i++;
+        }
+        prevSig = q;
+        prevWord = '';
+        continue;
+      }
+      if (ch === '/' && src[i + 1] !== '/' && src[i + 1] !== '*' && isRegexAllowedAfter(prevSig, prevWord)) {
+        var rs = i + 1;
+        var inC = false;
+        var ok = false;
+        while (rs < len) {
+          if (src[rs] === '\\') {
+            rs += 2;
+            continue;
+          }
+          if (src[rs] === '\n' || src[rs] === '\r') break;
+          if (src[rs] === '[') inC = true;
+          else if (src[rs] === ']' && inC) inC = false;
+          else if (src[rs] === '/' && !inC) {
+            ok = true;
+            rs++;
+            break;
+          }
+          rs++;
+        }
+        if (ok) {
+          i = rs;
+          prevSig = '/';
+          prevWord = '';
+          continue;
+        }
+      }
+      if (isIdentChar(ch)) {
+        var ws = i;
+        i++;
+        while (i < len && isIdentChar(src[i])) i++;
+        prevWord = src.slice(ws, i);
+        prevSig = prevWord[prevWord.length - 1];
+        continue;
+      }
+      if (ch === '{') depth++;
+      else if (ch === '}') {
+        depth--;
+        if (depth === 0) return i;
+      }
+      prevSig = ch;
+      prevWord = '';
+      i++;
+    }
+    return -1;
+  }
+
+  function parseExportSpecList(specListStr) {
+    var items = specListStr.split(',');
+    var pairs = [];
+    for (var i = 0; i < items.length; i++) {
+      var part = items[i].trim();
+      if (!part) continue;
+      var m = part.match(/^([A-Za-z0-9_$]+)(?:\s+as\s+([A-Za-z0-9_$]+))?$/);
+      if (m) {
+        pairs.push({ local: m[1], exported: m[2] || m[1] });
+      }
+    }
+    return pairs;
+  }
+
+  function parseImportNamedList(specListStr) {
+    var items = specListStr.split(',');
+    var bindings = [];
+    for (var i = 0; i < items.length; i++) {
+      var part = items[i].trim();
+      if (!part) continue;
+      var m = part.match(/^([A-Za-z0-9_$]+)(?:\s+as\s+([A-Za-z0-9_$]+))?$/);
+      if (m) {
+        var imported = m[1];
+        var local = m[2] || m[1];
+        bindings.push(imported === local ? imported : imported + ':' + local);
+      }
+    }
+    return '{' + bindings.join(',') + '}';
+  }
+
+  /**
+   * Rewrites ES module static `import` / `export` statements and dynamic `import(...)`
+   * into an async function body receiving `(__slf_import, __slf_exports, __slf_meta)`.
+   */
+  function rewriteEsmSyntax(code) {
+    var deferredGetters = [];
+    var out = code;
+
+    // 1. Replace `import.meta.url` / `import.meta`
+    out = out.replace(/\bimport\.meta\b/g, '__slf_meta');
+
+    // Run static import/export passes until fixed-point so back-to-back `;import...;import...` all match cleanly
+    var replaceUntilStable = function (str, regex, replacer) {
+      var prev;
+      var cur = str;
+      do {
+        prev = cur;
+        cur = cur.replace(regex, replacer);
+      } while (cur !== prev);
+      return cur;
+    };
+
+    // 2. Static imports (leave trailing `;` intact or emit trailing `;` so next statement sees `;`!)
+    // 2a. `import * as ns from "spec"`
+    out = replaceUntilStable(
+      out,
+      /(^|[;\n}])\s*import\s*\*\s*as\s+([A-Za-z0-9_$]+)\s*from\s*(['"][^'"]+['"])/g,
+      '$1var $2=await __slf_import($3)'
+    );
+
+    // 2b. `import def, * as ns from "spec"`
+    out = replaceUntilStable(
+      out,
+      /(^|[;\n}])\s*import\s+([A-Za-z0-9_$]+)\s*,\s*\*\s*as\s+([A-Za-z0-9_$]+)\s*from\s*(['"][^'"]+['"])/g,
+      '$1var $3=await __slf_import($4),$2=$3.default'
+    );
+
+    // 2c. `import def, { a as b, c } from "spec"`
+    out = replaceUntilStable(
+      out,
+      /(^|[;\n}])\s*import\s+([A-Za-z0-9_$]+)\s*,\s*\{([^}]*)\}\s*from\s*(['"][^'"]+['"])/g,
+      function (_, pre, defLocal, namedStr, spec) {
+        return (
+          pre +
+          'var __m=await __slf_import(' +
+          spec +
+          '),' +
+          defLocal +
+          '=__m.default,' +
+          parseImportNamedList(namedStr) +
+          '=__m'
+        );
+      }
+    );
+
+    // 2d. `import { a as b, c } from "spec"`
+    out = replaceUntilStable(
+      out,
+      /(^|[;\n}])\s*import\s*\{([^}]*)\}\s*from\s*(['"][^'"]+['"])/g,
+      function (_, pre, namedStr, spec) {
+        return pre + 'var ' + parseImportNamedList(namedStr) + '=await __slf_import(' + spec + ')';
+      }
+    );
+
+    // 2e. `import def from "spec"`
+    out = replaceUntilStable(
+      out,
+      /(^|[;\n}])\s*import\s+([A-Za-z0-9_$]+)\s+from\s*(['"][^'"]+['"])/g,
+      '$1var $2=(await __slf_import($3)).default'
+    );
+
+    // 2f. Side-effect `import "spec"`
+    out = replaceUntilStable(
+      out,
+      /(^|[;\n}])\s*import\s*(['"][^'"]+['"])/g,
+      '$1await __slf_import($2)'
+    );
+
+    // 3. Exports:
+    // 3a. `export * from "spec"`
+    out = replaceUntilStable(
+      out,
+      /(^|[;\n}])\s*export\s*\*\s*from\s*(['"][^'"]+['"])/g,
+      '$1Object.assign(__slf_exports,await __slf_import($2))'
+    );
+
+    // 3b. `export { a as b } from "spec"`
+    out = replaceUntilStable(
+      out,
+      /(^|[;\n}])\s*export\s*\{([^}]*)\}\s*from\s*(['"][^'"]+['"])/g,
+      function (_, pre, listStr, spec) {
+        var pairs = parseExportSpecList(listStr);
+        var assigns = pairs
+          .map(function (p) {
+            return '__slf_exports.' + p.exported + '=__re.' + p.local;
+          })
+          .join(',');
+        return pre + '{const __re=await __slf_import(' + spec + ');' + assigns + ';}';
+      }
+    );
+
+    // 3c. `export { a as b, c }`
+    out = replaceUntilStable(
+      out,
+      /(^|[;\n}])\s*export\s*\{([^}]*)\}/g,
+      function (_, pre, listStr) {
+        var pairs = parseExportSpecList(listStr);
+        for (var i = 0; i < pairs.length; i++) {
+          deferredGetters.push(pairs[i]);
+        }
+        return pre;
+      }
+    );
+
+    // 3d. `export const/let/var name = ...` -> eager assign onto `__slf_exports` AND live getter!
+    out = replaceUntilStable(
+      out,
+      /(^|[;\n}])\s*export\s+(const|let|var)\s+([A-Za-z0-9_$]+)\s*=/g,
+      function (_, pre, kw, name) {
+        deferredGetters.push({ local: name, exported: name });
+        return pre + kw + ' ' + name + '=__slf_exports.' + name + '=';
+      }
+    );
+
+    // 3e. `export async function name` / `export function name` / `export class name`
+    out = replaceUntilStable(
+      out,
+      /(^|[;\n}])\s*export\s+(async\s+function|function|class)\s+([A-Za-z0-9_$]+)/g,
+      function (_, pre, kw, name) {
+        deferredGetters.push({ local: name, exported: name });
+        return pre + kw + ' ' + name;
+      }
+    );
+
+    // 3f. `export default ...`
+    out = replaceUntilStable(
+      out,
+      /(^|[;\n}])\s*export\s+default\s+/g,
+      '$1__slf_exports.default='
+    );
+
+    // 4. Dynamic `import(...)` -> `__slf_import(...)` (avoid matching `foo.import(`)
+    out = out.replace(/(^|[^.\w$])import\s*\(/g, '$1__slf_import(');
+
+    if (deferredGetters.length > 0) {
+      var seenExp = Object.create(null);
+      var propDefs = [];
+      for (var gIdx = 0; gIdx < deferredGetters.length; gIdx++) {
+        var p = deferredGetters[gIdx];
+        if (seenExp[p.exported]) continue;
+        seenExp[p.exported] = true;
+        propDefs.push(
+          JSON.stringify(p.exported) +
+            ':{enumerable:true,configurable:true,get:()=>{try{return ' +
+            p.local +
+            '}catch(_){return undefined}}}'
+        );
+      }
+      // Prepend live getters at TOP of module body so even circular/self-imports mid-module work!
+      out = 'Object.defineProperties(__slf_exports,{' + propDefs.join(',') + '});\n' + out;
+    }
+
+    return out;
+  }
+
+  /**
+   * Boots the full ES Module + ImportMap graph on Safari < 16.4 when the page uses `<script type="importmap">`
+   * or module scripts that crashed due to `static {}` / bare specifiers.
+   */
+  function bootEsmRescueIfNeeded(g, report) {
+    var doc = g.document;
+    if (!doc) return;
+    if (supportsNativeImportMapAndStaticBlocks()) return;
+
+    installSafeRegExpWrapper(g);
+    installInteractiveDomPolyfills(g, report && report.applied);
+
+    var started = false;
+    function startRescue() {
+      if (started) return;
+      var importMapEl = doc.querySelector && doc.querySelector('script[type="importmap"]');
+      if (!importMapEl) return;
+      started = true;
+
+      var importMap = { imports: {}, scopes: {} };
+      try {
+        var parsed = JSON.parse(importMapEl.textContent || '{}');
+        if (parsed.imports) importMap.imports = parsed.imports;
+        if (parsed.scopes) importMap.scopes = parsed.scopes;
+      } catch (_) {}
+
+      var pageBaseUrl = (g.location && g.location.href) || '';
+      var inFlight = Object.create(null);
+      var finalized = Object.create(null);
+
+      function resolveSpecifier(spec, parentUrl) {
+        if (importMap.imports && Object.prototype.hasOwnProperty.call(importMap.imports, spec)) {
+          return new g.URL(importMap.imports[spec], pageBaseUrl).href;
+        }
+        var keys = Object.keys(importMap.imports || {});
+        for (var i = 0; i < keys.length; i++) {
+          var k = keys[i];
+          if (k.slice(-1) === '/' && spec.indexOf(k) === 0) {
+            return new g.URL(importMap.imports[k] + spec.slice(k.length), pageBaseUrl).href;
+          }
+        }
+        return new g.URL(spec, parentUrl || pageBaseUrl).href;
+      }
+
+      function loadModuleSafe(spec, parentUrl, visiting) {
+        var url = resolveSpecifier(spec, parentUrl);
+        if (finalized[url]) return Promise.resolve(finalized[url]);
+        var chain = visiting || Object.create(null);
+        if (chain[url] && inFlight[url]) {
+          // Circular dependency (e.g. `core.js` importing `./core.js` at top level): return live namespace immediately!
+          return Promise.resolve(inFlight[url].exportsObj);
+        }
+        if (inFlight[url]) return inFlight[url].promise;
+
+        var exportsObj = Object.create(null);
+        Object.defineProperty(exportsObj, Symbol.toStringTag, { value: 'Module' });
+        Object.defineProperty(exportsObj, '__esModule', { value: true });
+
+        var nextChain = Object.assign(Object.create(null), chain);
+        nextChain[url] = true;
+
+        var p = g
+          .fetch(url, { credentials: 'omit', cache: 'force-cache' })
+          .then(function (res) {
+            if (!res.ok) throw new Error('HTTP ' + res.status + ' loading ' + url);
+            return res.text();
+          })
+          .then(function (rawSource) {
+            var transformed = transformModernJsModule(rawSource);
+            var AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
+            var fn = new AsyncFunction(
+              '__slf_import',
+              '__slf_exports',
+              '__slf_meta',
+              transformed + '\n//# sourceURL=' + url
+            );
+            var childImport = function (childSpec) {
+              return loadModuleSafe(String(childSpec), url, nextChain);
+            };
+            return fn(childImport, exportsObj, { url: url }).then(function () {
+              finalized[url] = exportsObj;
+              return exportsObj;
+            });
+          });
+
+        inFlight[url] = { promise: p, exportsObj: exportsObj };
+        return p;
+      }
+
+      var moduleScripts = doc.querySelectorAll('script[type="module"][src]');
+      if (!moduleScripts.length) return;
+
+      if (report && report.applied) {
+        report.applied.push('ESM&ImportMapRescue(' + moduleScripts.length + ')');
+      }
+
+      // Load entry `<script type="module" src="...">` sequentially in document order
+      var chainPromise = Promise.resolve();
+      for (var s = 0; s < moduleScripts.length; s++) {
+        (function (scriptEl) {
+          var src = scriptEl.src || scriptEl.getAttribute('src');
+          if (!src) return;
+          chainPromise = chainPromise
+            .then(function () {
+              return loadModuleSafe(src, pageBaseUrl, null);
+            })
+            .catch(function (err) {
+              if (report && report.errors) {
+                report.errors.push({
+                  type: 'ESMRescueError',
+                  message: String((err && err.message) || err).slice(0, 220),
+                  source: src,
+                  line: 0
+                });
+              }
+            });
+        })(moduleScripts[s]);
+      }
+    }
+
+    if (doc.readyState === 'loading') {
+      doc.addEventListener('DOMContentLoaded', startRescue, { once: true });
+    } else {
+      startRescue();
+    }
+  }
+
+  return {
+    sanitizeLookbehindPattern: sanitizeLookbehindPattern,
+    installSafeRegExpWrapper: installSafeRegExpWrapper,
+    installInteractiveDomPolyfills: installInteractiveDomPolyfills,
+    transformModernJsModule: transformModernJsModule,
+    bootEsmRescueIfNeeded: bootEsmRescueIfNeeded
+  };
+});
+
+  // --- 3. Shadow DOM Control Sheet & Rescue Pill ---
 /**
  * In-page Shadow DOM Control Panel & White-Screen Rescue Pill for Userscript mode
  * - Zero visual footprint during normal browsing
@@ -1309,7 +2459,7 @@
       hostEl = doc.createElement('div');
       hostEl.id = '__safari_reborn_ui__';
       hostEl.style.cssText =
-        'position:fixed;top:0;left:0;right:0;bottom:0;z-index:2147483647;pointer-events:none;display:block;margin:0;padding:0;border:0;';
+        'position:fixed;top:0;left:0;width:0;height:0;overflow:visible;z-index:2147483647;pointer-events:none;display:block;margin:0;padding:0;border:0;';
       shadow = hostEl.attachShadow ? hostEl.attachShadow({ mode: 'open' }) : hostEl;
 
       var style = doc.createElement('style');
@@ -1557,6 +2707,10 @@
   var report = factory
     ? factory.installLegacyFixes(pageGlobal, siteCfg)
     : { installed: false, applied: [], errors: [] };
+
+  if (siteCfg.enabled && siteCfg.fixJs !== false && pageGlobal.__SafariRebornEsmRescue__) {
+    pageGlobal.__SafariRebornEsmRescue__.bootEsmRescueIfNeeded(pageGlobal, report);
+  }
 
   // Dual-world insurance: if the Userscript manager ran us in an isolated content-script world
   // (e.g. Stay default mode or strict-CSP auto fallback), also inject synchronously into page MAIN world!
