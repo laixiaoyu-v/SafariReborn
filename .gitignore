@@ -1,0 +1,8 @@
+node_modules/
+build/
+dist/
+Payload/
+ios/*.xcodeproj/
+ios/SafariLegacyFixExtension/Resources/
+ios/SafariLegacyFix/Assets.xcassets/AppIcon.appiconset/
+.DS_Store

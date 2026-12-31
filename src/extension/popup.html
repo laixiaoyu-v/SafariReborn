@@ -1,0 +1,95 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>SafariReborn</title>
+  <link rel="stylesheet" href="popup.css" />
+</head>
+<body>
+  <header class="header">
+    <div class="title-wrap">
+      <span class="dot" id="statusDot"></span>
+      <div>
+        <h1>SafariReborn</h1>
+        <p class="subtitle" id="hostLabel">正在读取当前标签页…</p>
+      </div>
+    </div>
+    <span class="mode-pill" id="modePill">检测中</span>
+  </header>
+
+  <section class="card">
+    <div class="row">
+      <div class="row-text">
+        <span class="row-title">在此网站启用修复</span>
+        <span class="row-desc">出现兼容冲突时可单独关闭当前域名</span>
+      </div>
+      <label class="switch">
+        <input type="checkbox" id="toggleSiteEnabled" checked />
+        <span class="slider"></span>
+      </label>
+    </div>
+
+    <div class="divider"></div>
+
+    <div class="row">
+      <div class="row-text">
+        <span class="row-title">伪装 iOS 17.6 Safari 版本号</span>
+        <span class="row-desc">绕过当前网站“浏览器版本过低”拦截提示</span>
+      </div>
+      <label class="switch">
+        <input type="checkbox" id="toggleSiteUa" />
+        <span class="slider"></span>
+      </label>
+    </div>
+  </section>
+
+  <section class="card">
+    <div class="section-label">全局修复模块 (iOS 15.7 专项)</div>
+    <div class="row compact">
+      <span class="row-title">现代 JS API 垫片 (ES2023–2025)</span>
+      <label class="switch">
+        <input type="checkbox" id="toggleFixJs" checked />
+        <span class="slider"></span>
+      </label>
+    </div>
+    <div class="divider"></div>
+    <div class="row compact">
+      <span class="row-title">CSS @container 降级与视口修复</span>
+      <label class="switch">
+        <input type="checkbox" id="toggleFixCss" checked />
+        <span class="slider"></span>
+      </label>
+    </div>
+    <div class="divider"></div>
+    <div class="row compact">
+      <span class="row-title">软键盘收起错位自动复位</span>
+      <label class="switch">
+        <input type="checkbox" id="toggleFixKeyboard" checked />
+        <span class="slider"></span>
+      </label>
+    </div>
+  </section>
+
+  <section class="card" id="diagCard">
+    <div class="section-header">
+      <span class="section-label">本页已注入补丁</span>
+      <span class="count-badge" id="patchCount">0 项</span>
+    </div>
+    <div class="chips" id="patchChips">
+      <span class="chip muted">尚未加载或无需额外补丁</span>
+    </div>
+
+    <div id="errorBox" class="error-box hidden">
+      <div class="error-title" id="errorTitle">捕获到页面脚本错误</div>
+      <pre class="error-detail" id="errorDetail"></pre>
+    </div>
+  </section>
+
+  <footer class="footer">
+    <button id="reloadBtn" class="primary-btn" type="button">保存并刷新当前网页</button>
+  </footer>
+
+  <script src="popup.js"></script>
+</body>
+</html>

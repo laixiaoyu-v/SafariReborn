@@ -1,0 +1,72 @@
+name: SafariLegacyFix
+options:
+  bundleIdPrefix: com.legacyfix
+  deploymentTarget:
+    iOS: "15.0"
+  xcodeVersion: "15.0"
+
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    IPHONEOS_DEPLOYMENT_TARGET: "15.0"
+    TARGETED_DEVICE_FAMILY: "1,2"
+    ENABLE_BITCODE: NO
+    CODE_SIGNING_ALLOWED: NO
+    CODE_SIGNING_REQUIRED: NO
+    CODE_SIGN_IDENTITY: ""
+
+targets:
+  SafariLegacyFix:
+    type: application
+    platform: iOS
+    deploymentTarget: "15.0"
+    sources:
+      - path: SafariLegacyFix/AppDelegate.swift
+      - path: SafariLegacyFix/SceneDelegate.swift
+      - path: SafariLegacyFix/MainViewController.swift
+      - path: SafariLegacyFix/Assets.xcassets
+    settings:
+      base:
+        PRODUCT_NAME: SafariLegacyFix
+        PRODUCT_BUNDLE_IDENTIFIER: com.legacyfix.safari
+        INFOPLIST_FILE: SafariLegacyFix/Info.plist
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+    dependencies:
+      - target: SafariLegacyFixExtension
+        embed: true
+        codeSign: false
+
+  SafariLegacyFixExtension:
+    type: app-extension
+    platform: iOS
+    deploymentTarget: "15.0"
+    sources:
+      - path: SafariLegacyFixExtension/SafariWebExtensionHandler.swift
+      - path: SafariLegacyFixExtension/Resources/manifest.json
+        buildPhase: resources
+      - path: SafariLegacyFixExtension/Resources/background.js
+        buildPhase: resources
+      - path: SafariLegacyFixExtension/Resources/content-start.js
+        buildPhase: resources
+      - path: SafariLegacyFixExtension/Resources/polyfills-main.js
+        buildPhase: resources
+      - path: SafariLegacyFixExtension/Resources/popup.html
+        buildPhase: resources
+      - path: SafariLegacyFixExtension/Resources/popup.css
+        buildPhase: resources
+      - path: SafariLegacyFixExtension/Resources/popup.js
+        buildPhase: resources
+      - path: SafariLegacyFixExtension/Resources/_locales
+        type: folder
+        buildPhase: resources
+      - path: SafariLegacyFixExtension/Resources/images
+        type: folder
+        buildPhase: resources
+    settings:
+      base:
+        PRODUCT_NAME: SafariLegacyFixExtension
+        PRODUCT_BUNDLE_IDENTIFIER: com.legacyfix.safari.extension
+        INFOPLIST_FILE: SafariLegacyFixExtension/Info.plist
+        SKIP_INSTALL: YES
+    dependencies:
+      - sdk: SafariServices.framework
