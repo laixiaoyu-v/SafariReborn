@@ -13,7 +13,7 @@ permissions:
 jobs:
   build-tipa:
     name: Build SafariReborn (.tipa) for iOS 15+
-    runs-on: macos-14
+    runs-on: macos-latest
 
     steps:
       - name: Checkout repository
