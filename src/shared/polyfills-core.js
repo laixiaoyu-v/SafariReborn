@@ -19,8 +19,14 @@
 })(typeof globalThis !== 'undefined' ? globalThis : typeof window !== 'undefined' ? window : this, function () {
   'use strict';
 
-  var MODERN_IOS_UA =
+  var MODERN_IOS_SAFARI_UA =
     'Mozilla/5.0 (iPhone; CPU iPhone OS 17_6 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.6 Mobile/15E148 Safari/604.1';
+  var MODERN_IOS_CHROME_UA =
+    'Mozilla/5.0 (iPhone; CPU iPhone OS 17_6 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) CriOS/131.0.6778.73 Mobile/15E148 Safari/604.1';
+  var MODERN_IPAD_CHROME_UA =
+    'Mozilla/5.0 (iPad; CPU OS 17_6 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) CriOS/131.0.6778.73 Mobile/15E148 Safari/604.1';
+  var MODERN_IPAD_SAFARI_UA =
+    'Mozilla/5.0 (iPad; CPU OS 17_6 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.6 Mobile/15E148 Safari/604.1';
 
   function defineMethod(target, name, fn) {
     if (!target || target[name] !== undefined) return false;
@@ -1094,9 +1100,18 @@
     }
   }
 
+  function computeModernSpoofedUa(origUa, customUa) {
+    if (customUa) return customUa;
+    var ua = String(origUa || '');
+    var isIPad = ua.indexOf('iPad') !== -1;
+    var isChrome = ua.indexOf('CriOS/') !== -1;
+    if (isChrome) return isIPad ? MODERN_IPAD_CHROME_UA : MODERN_IOS_CHROME_UA;
+    return isIPad ? MODERN_IPAD_SAFARI_UA : MODERN_IOS_SAFARI_UA;
+  }
+
   function installUserAgentSpoof(g, customUa, applied) {
     if (!g.navigator) return;
-    var targetUa = customUa || MODERN_IOS_UA;
+    var targetUa = computeModernSpoofedUa(g.navigator.userAgent, customUa);
     var targetAppVersion = targetUa.replace(/^Mozilla\//, '');
     try {
       Object.defineProperty(g.navigator, 'userAgent', {
@@ -1111,7 +1126,7 @@
         },
         configurable: true
       });
-      applied.push('UserAgentSpoof(17.6)');
+      applied.push(targetUa.indexOf('CriOS/') !== -1 ? 'UserAgentSpoof(Chrome131/iOS17.6)' : 'UserAgentSpoof(17.6)');
     } catch (_) {}
   }
 
@@ -1202,7 +1217,8 @@
   }
 
   return {
-    MODERN_IOS_UA: MODERN_IOS_UA,
+    MODERN_IOS_UA: MODERN_IOS_SAFARI_UA,
+    MODERN_IOS_CHROME_UA: MODERN_IOS_CHROME_UA,
     installLegacyFixes: installLegacyFixes,
     transformCssForLegacyWebKit: transformCssForLegacyWebKit
   };

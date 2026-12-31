@@ -1,0 +1,91 @@
+name: Build Chrome TrollFools Dylib
+
+on:
+  push:
+    branches: [chrome-dylib]
+    tags: ["dylib-v*"]
+  pull_request:
+    branches: [chrome-dylib]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-dylib:
+    name: Build SafariReborn.dylib for Chrome iOS (TrollFools)
+    runs-on: macos-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Generate embedded WKUserScript payloads & run all tests
+        run: |
+          npm run build:dylib
+          npm run build:ext
+          npm test
+
+      - name: Install ldid
+        run: |
+          brew install ldid
+
+      - name: Compile SafariReborn.dylib (arm64 iOS 15.0+ pure Objective-C)
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          SDK_PATH="$(xcrun --sdk iphoneos --show-sdk-path)"
+
+          xcrun --sdk iphoneos clang \
+            -arch arm64 \
+            -miphoneos-version-min=15.0 \
+            -isysroot "$SDK_PATH" \
+            -dynamiclib \
+            -fobjc-arc \
+            -O2 \
+            -Wall -Wextra -Wno-unused-parameter \
+            -install_name "@rpath/SafariReborn.dylib" \
+            -framework Foundation \
+            -framework UIKit \
+            -framework WebKit \
+            dylib/SafariRebornTweak.m \
+            -o "dist/SafariReborn.dylib"
+
+          ldid -S "dist/SafariReborn.dylib"
+
+          echo "=== Mach-O File Info ==="
+          file "dist/SafariReborn.dylib"
+          echo "=== Linked Libraries (verifying zero Substrate/ElleKit dependency) ==="
+          otool -L "dist/SafariReborn.dylib"
+          ls -lh "dist/SafariReborn.dylib"
+
+      - name: Upload SafariReborn.dylib Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: SafariReborn-Chrome-Dylib
+          path: dist/SafariReborn.dylib
+          if-no-files-found: error
+
+      - name: Publish Release (on dylib-v* tag)
+        if: startsWith(github.ref, 'refs/tags/dylib-v')
+        uses: softprops/action-gh-release@v2
+        with:
+          name: "SafariReborn.dylib for Chrome iOS (${{ github.ref_name }})"
+          body: |
+            ### SafariReborn.dylib — Chrome 浏览器专用巨魔注入器 (TrollFools) 插件
+            - **适用环境**：iOS 15.0 – 15.8（免越狱 TrollStore + TrollFools）
+            - **使用方法**：
+              1. 下载下方的 **`SafariReborn.dylib`** 到手机本地「文件」App。
+              2. 打开 **TrollFools（巨魔注入器）** → 在应用列表中找到 **Chrome** → 点击 **注入（Inject）** → 选择 `SafariReborn.dylib`。
+              3. 打开 Chrome 即可自动对**全部网页（普通标签页、无痕模式、弹窗网页）**生效！
+            - **特性亮点**：
+              - 零第三方越狱库依赖（不依赖 Substrate / ElleKit，纯原生 Objective-C Runtime Hook，注入 App Store 版 Chrome 100% 稳定不闪退）。
+              - 双 `WKContentWorld` 协同注入：在 `pageWorld` 极早同步绕过 `script-src` 补齐全部 ES2023–ES2025 API、`checkVisibility`、`Popover API`、`requestSubmit`、外链 CSS `@media` 范围语法与软键盘复位；在 `SafariRebornIsolated` 隔离环境自动绕过 `'unsafe-eval'` CSP 转译并拉起 GitHub 等网站的 `<script type="importmap">` + `class static{}` 模块。
+              - 原生 HTTP `User-Agent` 同步：在页面右下角 `⚙` 面板开启版本伪装时，自动同步设置 `WKWebView.customUserAgent` 为新版 iOS 17.6 Chrome (`CriOS/131`)。
+          files: |
+            dist/SafariReborn.dylib
