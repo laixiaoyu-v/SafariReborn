@@ -5,19 +5,19 @@ import { fileURLToPath } from 'node:url';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const rootDir = path.resolve(__dirname, '..');
 
-const VERSION = '1.1.0';
+const VERSION = '1.1.1';
 const REPO_RAW_BASE = 'https://raw.githubusercontent.com/laixiaoyu-v/SafariReborn/main/userscript';
 
 const METADATA_BLOCK = `// ==UserScript==
 // @name         SafariReborn (iOS 15 Safari 内核修复)
 // @namespace    https://github.com/laixiaoyu-v/SafariReborn
 // @version      ${VERSION}
-// @description  免越狱修复 iOS 15 (15.0-15.8) Safari 内核老旧导致的现代网页白屏、ES2023-2025 API 缺失、@container 失效、软键盘收起错位与版本过低拦截（三指轻点屏幕呼出控制面板）
+// @description  免越狱修复 iOS 15 (15.0-15.8) Safari 内核老旧导致的现代网页白屏、ES2023-2025 API 缺失、@container 失效、软键盘收起错位与版本过低拦截（双指轻点或右下角小扳手呼出面板）
 // @author       SafariReborn
 // @match        http://*/*
 // @match        https://*/*
 // @run-at       document-start
-// @inject-into  page
+// @inject-into  auto
 // @weight       999
 // @grant        none
 // @updateURL    ${REPO_RAW_BASE}/SafariReborn.meta.js
@@ -53,7 +53,8 @@ function buildUserscript() {
     fixJs: true,
     fixCss: true,
     fixViewportAndKeyboard: true,
-    spoofUa: false
+    spoofUa: false,
+    hideFab: false
   };
 
   try {
@@ -65,6 +66,7 @@ function buildUserscript() {
       siteCfg.fixCss = parsed.fixCss !== false;
       siteCfg.fixViewportAndKeyboard = parsed.fixViewportAndKeyboard !== false;
       siteCfg.spoofUa = parsed.spoofUa === true;
+      siteCfg.hideFab = parsed.hideFab === true;
     }
   } catch (_) {}
 

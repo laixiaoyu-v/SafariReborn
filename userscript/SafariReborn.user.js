@@ -1,13 +1,13 @@
 // ==UserScript==
 // @name         SafariReborn (iOS 15 Safari 内核修复)
 // @namespace    https://github.com/laixiaoyu-v/SafariReborn
-// @version      1.1.0
-// @description  免越狱修复 iOS 15 (15.0-15.8) Safari 内核老旧导致的现代网页白屏、ES2023-2025 API 缺失、@container 失效、软键盘收起错位与版本过低拦截（三指轻点屏幕呼出控制面板）
+// @version      1.1.1
+// @description  免越狱修复 iOS 15 (15.0-15.8) Safari 内核老旧导致的现代网页白屏、ES2023-2025 API 缺失、@container 失效、软键盘收起错位与版本过低拦截（双指轻点或右下角小扳手呼出面板）
 // @author       SafariReborn
 // @match        http://*/*
 // @match        https://*/*
 // @run-at       document-start
-// @inject-into  page
+// @inject-into  auto
 // @weight       999
 // @grant        none
 // @updateURL    https://raw.githubusercontent.com/laixiaoyu-v/SafariReborn/main/userscript/SafariReborn.meta.js
@@ -26,7 +26,8 @@
     fixJs: true,
     fixCss: true,
     fixViewportAndKeyboard: true,
-    spoofUa: false
+    spoofUa: false,
+    hideFab: false
   };
 
   try {
@@ -38,6 +39,7 @@
       siteCfg.fixCss = parsed.fixCss !== false;
       siteCfg.fixViewportAndKeyboard = parsed.fixViewportAndKeyboard !== false;
       siteCfg.spoofUa = parsed.spoofUa === true;
+      siteCfg.hideFab = parsed.hideFab === true;
     }
   } catch (_) {}
 
@@ -1015,16 +1017,22 @@
     }
 
     function ensureShadowRoot() {
-      if (shadow) return shadow;
+      if (shadow) {
+        var curTarget = doc.body || doc.documentElement;
+        if (curTarget && hostEl && hostEl.parentNode !== curTarget) {
+          curTarget.appendChild(hostEl);
+        }
+        return shadow;
+      }
       hostEl = doc.createElement('div');
       hostEl.id = '__safari_reborn_ui__';
-      hostEl.style.cssText = 'all:initial;position:fixed;z-index:2147483647;pointer-events:none;inset:0;';
+      hostEl.style.cssText =
+        'position:fixed;top:0;left:0;right:0;bottom:0;z-index:2147483647;pointer-events:none;display:block;margin:0;padding:0;border:0;';
       shadow = hostEl.attachShadow ? hostEl.attachShadow({ mode: 'open' }) : hostEl;
 
       var style = doc.createElement('style');
       style.textContent = [
-        ':host { all: initial; }',
-        '.backdrop { position: fixed; inset: 0; background: rgba(0,0,0,0.42); display: none; align-items: flex-end; justify-content: center; pointer-events: auto; font-family: -apple-system, BlinkMacSystemFont, sans-serif; -webkit-backdrop-filter: blur(4px); backdrop-filter: blur(4px); }',
+        '.backdrop { position: fixed; top: 0; left: 0; right: 0; bottom: 0; background: rgba(0,0,0,0.42); display: none; align-items: flex-end; justify-content: center; pointer-events: auto; font-family: -apple-system, BlinkMacSystemFont, sans-serif; -webkit-backdrop-filter: blur(4px); backdrop-filter: blur(4px); }',
         '.backdrop.open { display: flex; }',
         '.sheet { width: 100%; max-width: 460px; background: #f2f2f7; color: #1c1c1e; border-radius: 18px 18px 0 0; padding: 16px 16px calc(20px + env(safe-area-inset-bottom, 0px)); box-shadow: 0 -6px 28px rgba(0,0,0,0.22); max-height: 82vh; overflow-y: auto; }',
         '@media (prefers-color-scheme: dark) { .sheet { background: #1c1c1e; color: #f2f2f7; } .card { background: #2c2c2e !important; } .sub { color: #98989d !important; } }',
@@ -1042,14 +1050,38 @@
         '.chip { font-size: 11px; padding: 3px 7px; border-radius: 6px; background: rgba(0,122,255,0.14); color: #0a84ff; font-family: ui-monospace, Menlo, monospace; }',
         '.err { margin-top: 8px; padding: 8px; border-radius: 8px; background: rgba(255,59,48,0.14); color: #ff453a; font-size: 11px; font-family: ui-monospace, Menlo, monospace; white-space: pre-wrap; word-break: break-all; }',
         '.save-btn { width: 100%; border: none; border-radius: 11px; padding: 12px; background: #007aff; color: #fff; font-size: 15px; font-weight: 600; margin-top: 4px; }',
+        '.fab { position: fixed; right: 10px; bottom: calc(74px + env(safe-area-inset-bottom, 0px)); width: 32px; height: 32px; border-radius: 16px; background: rgba(0,122,255,0.82); color: #fff; font-size: 15px; display: flex; align-items: center; justify-content: center; box-shadow: 0 2px 10px rgba(0,0,0,0.22); pointer-events: auto; opacity: 0.45; transition: opacity 0.2s; -webkit-user-select: none; user-select: none; }',
+        '.fab:active { opacity: 1; }',
+        '.fab.hidden { display: none; }',
         '.pill { position: fixed; left: 50%; bottom: calc(14px + env(safe-area-inset-bottom, 0px)); transform: translateX(-50%); background: rgba(28,28,30,0.92); color: #fff; padding: 8px 14px; border-radius: 999px; font-size: 12px; font-weight: 500; font-family: -apple-system, sans-serif; box-shadow: 0 4px 16px rgba(0,0,0,0.28); pointer-events: auto; display: none; align-items: center; gap: 8px; white-space: nowrap; max-width: 92vw; }',
         '.pill.show { display: inline-flex; }',
         '.pill-x { opacity: 0.7; padding-left: 4px; font-size: 14px; }'
       ].join('\n');
       shadow.appendChild(style);
 
-      var mountTarget = doc.body || doc.documentElement;
-      if (mountTarget) mountTarget.appendChild(hostEl);
+      // Mount a tiny semi-transparent floating button so the user immediately sees the script is active & can tap once to open
+      if (currentConfig.hideFab !== true) {
+        var fab = doc.createElement('div');
+        fab.className = 'fab';
+        fab.title = 'SafariReborn';
+        fab.textContent = '⚙';
+        fab.addEventListener('click', function (e) {
+          e.stopPropagation();
+          openPanel();
+        });
+        shadow.appendChild(fab);
+      }
+
+      var mountHost = function () {
+        var target = doc.body || doc.documentElement;
+        if (target && hostEl.parentNode !== target) {
+          target.appendChild(hostEl);
+        }
+      };
+      mountHost();
+      if (!doc.body && doc.addEventListener) {
+        doc.addEventListener('DOMContentLoaded', mountHost, { once: true });
+      }
       return shadow;
     }
 
@@ -1096,6 +1128,10 @@
               '<div><div class="lbl">CSS @container 降级与软键盘错位修复</div><div class="desc">修复响应式卡片丢失与收起键盘后页面悬空</div></div>' +
               '<input type="checkbox" id="slfCss" ' + (currentConfig.fixCss !== false ? 'checked' : '') + ' />' +
             '</div>' +
+            '<div class="row">' +
+              '<div><div class="lbl">隐藏右下角半透明 ⚙ 悬浮球</div><div class="desc">隐藏后仍可通过网址加 #slf-panel 呼出</div></div>' +
+              '<input type="checkbox" id="slfHideFab" ' + (currentConfig.hideFab === true ? 'checked' : '') + ' />' +
+            '</div>' +
           '</div>' +
           '<div class="card">' +
             '<div class="lbl">本页已生效补丁 (' + appliedList.length + ' 项)</div>' +
@@ -1123,12 +1159,14 @@
         var en = root.getElementById('slfEn').checked;
         var ua = root.getElementById('slfUa').checked;
         var css = root.getElementById('slfCss').checked;
+        var hideFab = root.getElementById('slfHideFab').checked;
         saveConfigAndReload({
           enabled: en,
           fixJs: true,
           fixCss: css,
           fixViewportAndKeyboard: css,
-          spoofUa: ua
+          spoofUa: ua,
+          hideFab: hideFab
         });
       });
     }
@@ -1169,12 +1207,40 @@
       pill.classList.add('show');
     }
 
-    // Gesture 1: 3-finger tap anywhere on iOS Safari summons the SafariReborn control sheet
+    // Mount floating gear icon as soon as DOM is ready so user has a direct 1-tap entry
+    if (doc.readyState === 'loading') {
+      doc.addEventListener('DOMContentLoaded', function () {
+        ensureShadowRoot();
+        checkHashTrigger();
+      }, { once: true });
+    } else {
+      ensureShadowRoot();
+      checkHashTrigger();
+    }
+
+    // Gesture 1: 3-finger tap OR bottom-right corner double-tap
+    var lastCornerTap = 0;
     g.addEventListener(
       'touchstart',
       function (e) {
-        if (e && e.touches && e.touches.length === 3) {
+        if (!e || !e.touches) return;
+        if (e.touches.length === 3) {
           openPanel();
+          return;
+        }
+        if (e.touches.length === 1) {
+          var t = e.touches[0];
+          var w = g.innerWidth || 0;
+          var h = g.innerHeight || 0;
+          if (w > 0 && h > 0 && t.clientX > w - 70 && t.clientY > h - 120) {
+            var now = Date.now();
+            if (now - lastCornerTap < 380) {
+              openPanel();
+              lastCornerTap = 0;
+            } else {
+              lastCornerTap = now;
+            }
+          }
         }
       },
       { passive: true }
@@ -1182,16 +1248,11 @@
 
     // Gesture 2: `#slf-panel` URL hash trigger
     function checkHashTrigger() {
-      if (g.location.hash === '#slf-panel') {
+      if (g.location.hash && g.location.hash.indexOf('slf-panel') !== -1) {
         openPanel();
       }
     }
     g.addEventListener('hashchange', checkHashTrigger);
-    if (doc.readyState === 'loading') {
-      doc.addEventListener('DOMContentLoaded', checkHashTrigger, { once: true });
-    } else {
-      checkHashTrigger();
-    }
 
     // Watch for white-screen errors
     doc.addEventListener('__SafariLegacyFixReport__', function () {
