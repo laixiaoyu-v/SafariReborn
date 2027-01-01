@@ -226,13 +226,32 @@
         var fallbackResolvers = Object.create(null);
         var observerStarted = false;
 
+        var notifyConnectedIfNeeded = function (node) {
+          if (!node || !node.__slfCeUpgraded || node.__slfCeConnected) return;
+          if (node.isConnected && typeof node.connectedCallback === 'function') {
+            node.__slfCeConnected = true;
+            try {
+              node.connectedCallback();
+            } catch (err) {
+              if (g.console && g.console.error) g.console.error('[SLF CustomElement]', err);
+            }
+          }
+        };
+
         var upgradeSingleNode = function (node, Ctor) {
-          if (!node || node.__slfCeUpgraded || node instanceof Ctor) return;
+          if (!node) return;
+          if (node instanceof Ctor) {
+            node.__slfCeUpgraded = true;
+            notifyConnectedIfNeeded(node);
+            return;
+          }
+          if (node.__slfCeUpgraded) {
+            notifyConnectedIfNeeded(node);
+            return;
+          }
           node.__slfCeUpgraded = true;
           try {
             activeUpgradeNode = node;
-            // Calling `new Ctor()` runs `super()` -> `ShimmedHTMLElement` returns `node` ->
-            // JS engine stamps all `#private` fields and instance properties directly onto `node`!
             new Ctor();
           } catch (_) {
             activeUpgradeNode = null;
@@ -255,13 +274,7 @@
               }
             }
           } catch (_) {}
-          if (node.isConnected && typeof node.connectedCallback === 'function') {
-            try {
-              node.connectedCallback();
-            } catch (err) {
-              if (g.console && g.console.error) g.console.error('[SLF CustomElement]', err);
-            }
-          }
+          notifyConnectedIfNeeded(node);
         };
 
         var upgradeMatchingInSubtree = function (rootNode, tagName, Ctor) {
@@ -277,28 +290,66 @@
           }
         };
 
+        var upgradeAllRegisteredInSubtree = function (rootNode) {
+          if (!rootNode || rootNode.nodeType !== 1) return;
+          var names = Object.keys(fallbackDefs);
+          if (!names.length) return;
+          var low = rootNode.tagName ? rootNode.tagName.toLowerCase() : '';
+          if (fallbackDefs[low]) upgradeSingleNode(rootNode, fallbackDefs[low]);
+          if (rootNode.querySelectorAll) {
+            for (var k = 0; k < names.length; k++) {
+              var tName = names[k];
+              var inner = rootNode.querySelectorAll(tName);
+              for (var m = 0; m < inner.length; m++) {
+                upgradeSingleNode(inner[m], fallbackDefs[tName]);
+              }
+            }
+          }
+        };
+
+        if (typeof g.document.createElement === 'function' && !g.document.createElement.__slfCeWrapped) {
+          var origCreateEl = g.document.createElement.bind(g.document);
+          var wrappedCreateEl = function createElement(tagName, options) {
+            var el = arguments.length > 1 ? origCreateEl(tagName, options) : origCreateEl(tagName);
+            var key = String(tagName || '').toLowerCase();
+            if (el && fallbackDefs[key]) {
+              upgradeSingleNode(el, fallbackDefs[key]);
+            }
+            return el;
+          };
+          wrappedCreateEl.__slfCeWrapped = true;
+          try {
+            g.document.createElement = wrappedCreateEl;
+          } catch (_) {}
+        }
+
+        if (g.Node && g.Node.prototype && typeof g.Node.prototype.cloneNode === 'function' && !g.Node.prototype.cloneNode.__slfCeWrapped) {
+          var origCloneNode = g.Node.prototype.cloneNode;
+          var wrappedCloneNode = function cloneNode(deep) {
+            var cloned = origCloneNode.call(this, deep);
+            if (cloned && cloned.nodeType === 1) {
+              upgradeAllRegisteredInSubtree(cloned);
+            }
+            return cloned;
+          };
+          wrappedCloneNode.__slfCeWrapped = true;
+          try {
+            g.Node.prototype.cloneNode = wrappedCloneNode;
+          } catch (_) {}
+        }
+
         var ensureCeMutationObserver = function () {
           if (observerStarted || typeof g.MutationObserver !== 'function' || !g.document.documentElement) return;
           observerStarted = true;
           var mo = new g.MutationObserver(function (mutations) {
-            var names = Object.keys(fallbackDefs);
-            if (!names.length) return;
+            if (!Object.keys(fallbackDefs).length) return;
             for (var i = 0; i < mutations.length; i++) {
               var added = mutations[i].addedNodes;
               if (!added) continue;
               for (var j = 0; j < added.length; j++) {
                 var n = added[j];
-                if (!n || n.nodeType !== 1) continue;
-                var low = n.tagName ? n.tagName.toLowerCase() : '';
-                if (fallbackDefs[low]) upgradeSingleNode(n, fallbackDefs[low]);
-                if (n.querySelectorAll) {
-                  for (var k = 0; k < names.length; k++) {
-                    var tName = names[k];
-                    var inner = n.querySelectorAll(tName);
-                    for (var m = 0; m < inner.length; m++) {
-                      upgradeSingleNode(inner[m], fallbackDefs[tName]);
-                    }
-                  }
+                if (n && n.nodeType === 1) {
+                  upgradeAllRegisteredInSubtree(n);
                 }
               }
             }
@@ -308,20 +359,22 @@
 
         ce.define = function define(name, Ctor, options) {
           var tagName = String(name).toLowerCase();
-          var nativeSucceeded = false;
-          if (origDefine) {
+          var inIsolatedWorld = Boolean(g.__SAFARI_REBORN_DYLIB_ISOLATED__);
+          var nativeConfirmed = false;
+
+          if (origDefine && !inIsolatedWorld) {
             try {
               origDefine(tagName, Ctor, options);
-              // Check if an existing connected element in DOM actually upgraded to `instanceof Ctor`
               var probe = g.document.querySelector ? g.document.querySelector(tagName) : null;
-              if (!probe || probe instanceof Ctor) {
-                nativeSucceeded = true;
+              if (probe && probe instanceof Ctor) {
+                nativeConfirmed = true;
               }
             } catch (_) {
-              nativeSucceeded = false;
+              nativeConfirmed = false;
             }
           }
-          if (!nativeSucceeded) {
+
+          if (!nativeConfirmed) {
             fallbackDefs[tagName] = Ctor;
             ensureCeMutationObserver();
             upgradeMatchingInSubtree(g.document, tagName, Ctor);
@@ -1012,9 +1065,148 @@
   }
 
   /**
+   * Universal Late Lifecycle Event Replay (`DOMContentLoaded`, `readystatechange`, `window.load`):
+   * When ES Modules or classic scripts are transpiled & loaded asynchronously via `fetch()`, the browser's
+   * native `DOMContentLoaded`, `readystatechange`, and `window.load` events have ALREADY fired!
+   * Without replaying these missed lifecycle events to late-registered listeners:
+   * - GitHub 2FA `sessions.js` never runs `m()` (`#two-factor-alternatives-body` stays `display:none` -> blank "More options"!)
+   * - `@hotwired/turbo` never runs `interpretReadyState` (`Turbo` stays stuck in `loading` and never fires `turbo:load`!)
+   * - Thousands of Vite/Next/Rails/WordPress scripts waiting on `DOMContentLoaded` or `window.load` silently fail to init!
+   */
+  function createLateLifecycleReplayer(g, doc) {
+    var activeWindows = 0;
+    var graceTimer = null;
+    var pendingTimers = [];
+    var installed = false;
+
+    function isReplayActive() {
+      return activeWindows > 0;
+    }
+
+    function beginRescueWindow() {
+      if (graceTimer) {
+        g.clearTimeout(graceTimer);
+        graceTimer = null;
+      }
+      activeWindows++;
+      installInterceptors();
+    }
+
+    function endRescueWindow() {
+      if (activeWindows <= 0) return;
+      if (activeWindows === 1) {
+        // Hold replay window open 350ms after module promise chain settles to cover startup microtasks / lazy chunks
+        graceTimer = g.setTimeout(function () {
+          activeWindows = Math.max(0, activeWindows - 1);
+          graceTimer = null;
+        }, 350);
+      } else {
+        activeWindows--;
+      }
+    }
+
+    function makeSyntheticLifecycleEvent(type, targetObj) {
+      var evt;
+      try {
+        if (typeof g.Event === 'function') {
+          evt = new g.Event(type, { bubbles: type === 'DOMContentLoaded', cancelable: false });
+        }
+      } catch (_) {}
+      if (!evt) {
+        evt = { type: type, bubbles: type === 'DOMContentLoaded', cancelable: false };
+      }
+      try {
+        Object.defineProperty(evt, 'target', { configurable: true, value: doc });
+        Object.defineProperty(evt, 'currentTarget', { configurable: true, value: targetObj });
+      } catch (_) {}
+      return evt;
+    }
+
+    function invokeListener(targetObj, listener, evt) {
+      try {
+        if (typeof listener === 'function') {
+          listener.call(targetObj, evt);
+        } else if (listener && typeof listener.handleEvent === 'function') {
+          listener.handleEvent(evt);
+        }
+      } catch (err) {
+        if (g.console && g.console.error) g.console.error('[SLF LifecycleReplay]', err);
+      }
+    }
+
+    function wrapEventTarget(targetObj, origAdd, origRemove, isWindowTarget) {
+      targetObj.addEventListener = function addEventListener(type, listener, options) {
+        origAdd.call(targetObj, type, listener, options);
+        if (!isReplayActive() || !listener) return;
+
+        var state = doc.readyState;
+        var shouldReplay = false;
+        if (type === 'DOMContentLoaded' && state !== 'loading') {
+          shouldReplay = true;
+        } else if (!isWindowTarget && type === 'readystatechange' && state === 'complete') {
+          shouldReplay = true;
+        } else if (isWindowTarget && type === 'load' && state === 'complete') {
+          shouldReplay = true;
+        }
+
+        if (!shouldReplay) return;
+
+        var entry = { target: targetObj, type: type, listener: listener, cancelled: false };
+        pendingTimers.push(entry);
+
+        g.setTimeout(function () {
+          var idx = pendingTimers.indexOf(entry);
+          if (idx !== -1) pendingTimers.splice(idx, 1);
+          if (entry.cancelled) return;
+          if (options && typeof options === 'object' && options.once && origRemove) {
+            try {
+              origRemove.call(targetObj, type, listener, options);
+            } catch (_) {}
+          }
+          invokeListener(targetObj, listener, makeSyntheticLifecycleEvent(type, targetObj));
+        }, 0);
+      };
+
+      if (origRemove) {
+        targetObj.removeEventListener = function removeEventListener(type, listener, options) {
+          for (var i = 0; i < pendingTimers.length; i++) {
+            var e = pendingTimers[i];
+            if (e.target === targetObj && e.type === type && e.listener === listener) {
+              e.cancelled = true;
+            }
+          }
+          return origRemove.call(targetObj, type, listener, options);
+        };
+      }
+    }
+
+    function installInterceptors() {
+      if (installed) return;
+      installed = true;
+      if (doc && typeof doc.addEventListener === 'function' && !doc.addEventListener.__slfReplay) {
+        var docAdd = doc.addEventListener;
+        var docRem = typeof doc.removeEventListener === 'function' ? doc.removeEventListener : null;
+        wrapEventTarget(doc, docAdd, docRem, false);
+        doc.addEventListener.__slfReplay = true;
+      }
+      if (g && typeof g.addEventListener === 'function' && !g.addEventListener.__slfReplay) {
+        var winAdd = g.addEventListener;
+        var winRem = typeof g.removeEventListener === 'function' ? g.removeEventListener : null;
+        wrapEventTarget(g, winAdd, winRem, true);
+        g.addEventListener.__slfReplay = true;
+      }
+    }
+
+    return {
+      beginRescueWindow: beginRescueWindow,
+      endRescueWindow: endRescueWindow
+    };
+  }
+
+  /**
    * Universal ES Module & Modern JS Syntax Rescue Engine for Safari < 16.4:
    * Triggers automatically when ANY of the following holds:
-   * 1) Page uses `<script type="importmap">` (e.g. GitHub)
+   * 1) Page uses `<script type="importmap">` (e.g. GitHub, including dynamic Turbo Drive `<head>` navigations!)
    * 2) Page throws a parse-time `SyntaxError` / `Invalid regular expression` during script load (any Vite/Next/Nuxt/Webpack site!)
    * 3) User explicitly enabled `options.forceTranspile === true` for this site in the `⚙` panel
    */
@@ -1027,15 +1219,27 @@
     installSafeRegExpWrapper(g);
     installInteractiveDomPolyfills(g, report && report.applied);
 
-    var esmGraphBooted = false;
+    var replayer = createLateLifecycleReplayer(g, doc);
+    var rescueActiveMode = false;
+    var dynamicObserverStarted = false;
     var rescuedClassicUrls = Object.create(null);
-    var pageBaseUrl = (g.location && g.location.href) || '';
-    var pageOrigin = (g.location && g.location.origin) || '';
+    var importMap = { imports: {}, scopes: {} };
+    var inFlight = Object.create(null);
+    var finalized = Object.create(null);
+    var AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
+    var moduleChainPromise = Promise.resolve();
+    var inlineModSeq = 0;
+
+    function currentBaseUrl() {
+      return (g.location && g.location.href) || '';
+    }
 
     function fetchScriptText(url) {
+      var base = currentBaseUrl();
+      var pageOrigin = (g.location && g.location.origin) || '';
       var sameOrigin = false;
       try {
-        sameOrigin = new g.URL(url, pageBaseUrl).origin === pageOrigin;
+        sameOrigin = new g.URL(url, base).origin === pageOrigin;
       } catch (_) {}
       return g
         .fetch(url, {
@@ -1051,6 +1255,7 @@
     function rescueSingleClassicScript(scriptUrl) {
       if (!scriptUrl || rescuedClassicUrls[scriptUrl]) return;
       rescuedClassicUrls[scriptUrl] = true;
+      replayer.beginRescueWindow();
       fetchScriptText(scriptUrl)
         .then(function (rawSource) {
           var cleaned = rewriteSyntaxTokens(rawSource);
@@ -1062,123 +1267,171 @@
             report.applied.push('ClassicScriptSyntaxRescue');
           }
         })
-        .catch(function () {});
+        .catch(function () {})
+        .then(function () {
+          replayer.endRescueWindow();
+        });
     }
 
-    function startEsmGraphRescue(reasonTag) {
-      if (esmGraphBooted) return;
-      var moduleScripts = doc.querySelectorAll ? doc.querySelectorAll('script[type="module"]') : [];
-      if (!moduleScripts || !moduleScripts.length) return;
-      esmGraphBooted = true;
-
-      var importMap = { imports: {}, scopes: {} };
+    function syncAllImportMaps() {
       var importMapEls = doc.querySelectorAll ? doc.querySelectorAll('script[type="importmap"]') : [];
       for (var im = 0; im < importMapEls.length; im++) {
+        var el = importMapEls[im];
+        if (el.__slfMapProcessed) continue;
+        el.__slfMapProcessed = true;
         try {
-          var parsed = JSON.parse(importMapEls[im].textContent || '{}');
+          var parsed = JSON.parse(el.textContent || '{}');
           if (parsed.imports) Object.assign(importMap.imports, parsed.imports);
           if (parsed.scopes) Object.assign(importMap.scopes, parsed.scopes);
         } catch (_) {}
       }
+    }
 
-      var inFlight = Object.create(null);
-      var finalized = Object.create(null);
-      var AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
-
-      function resolveSpecifier(spec, parentUrl) {
-        if (importMap.imports && Object.prototype.hasOwnProperty.call(importMap.imports, spec)) {
-          return new g.URL(importMap.imports[spec], pageBaseUrl).href;
-        }
-        var keys = Object.keys(importMap.imports || {});
-        for (var i = 0; i < keys.length; i++) {
-          var k = keys[i];
-          if (k.slice(-1) === '/' && spec.indexOf(k) === 0) {
-            return new g.URL(importMap.imports[k] + spec.slice(k.length), pageBaseUrl).href;
-          }
-        }
-        return new g.URL(spec, parentUrl || pageBaseUrl).href;
+    function resolveSpecifier(spec, parentUrl) {
+      var base = currentBaseUrl();
+      if (importMap.imports && Object.prototype.hasOwnProperty.call(importMap.imports, spec)) {
+        return new g.URL(importMap.imports[spec], base).href;
       }
-
-      function loadModuleSafe(spec, parentUrl, visiting) {
-        var url = resolveSpecifier(spec, parentUrl);
-        if (finalized[url]) return Promise.resolve(finalized[url]);
-        var chain = visiting || Object.create(null);
-        if (chain[url] && inFlight[url]) {
-          return Promise.resolve(inFlight[url].exportsObj);
+      var keys = Object.keys(importMap.imports || {});
+      for (var i = 0; i < keys.length; i++) {
+        var k = keys[i];
+        if (k.slice(-1) === '/' && spec.indexOf(k) === 0) {
+          return new g.URL(importMap.imports[k] + spec.slice(k.length), base).href;
         }
-        if (inFlight[url]) return inFlight[url].promise;
-
-        var exportsObj = Object.create(null);
-        Object.defineProperty(exportsObj, Symbol.toStringTag, { value: 'Module' });
-        Object.defineProperty(exportsObj, '__esModule', { value: true });
-
-        var nextChain = Object.assign(Object.create(null), chain);
-        nextChain[url] = true;
-
-        var p = fetchScriptText(url).then(function (rawSource) {
-          var transformed = transformModernJsModule(rawSource);
-          var fn = new AsyncFunction(
-            '__slf_import',
-            '__slf_exports',
-            '__slf_meta',
-            transformed + '\n//# sourceURL=' + url
-          );
-          var childImport = function (childSpec) {
-            return loadModuleSafe(String(childSpec), url, nextChain);
-          };
-          return fn(childImport, exportsObj, { url: url }).then(function () {
-            finalized[url] = exportsObj;
-            return exportsObj;
-          });
-        });
-
-        inFlight[url] = { promise: p, exportsObj: exportsObj };
-        return p;
       }
+      return new g.URL(spec, parentUrl || base).href;
+    }
 
-      function executeInlineModuleSource(inlineCode, idx) {
-        var virtualUrl = pageBaseUrl.replace(/#.*$/, '') + '__slf_inline_mod_' + idx + '.js';
-        var exportsObj = Object.create(null);
-        var transformed = transformModernJsModule(inlineCode);
+    function loadModuleSafe(spec, parentUrl, visiting) {
+      var url = resolveSpecifier(spec, parentUrl);
+      if (finalized[url]) return Promise.resolve(finalized[url]);
+      var chain = visiting || Object.create(null);
+      if (chain[url] && inFlight[url]) {
+        return Promise.resolve(inFlight[url].exportsObj);
+      }
+      if (inFlight[url]) return inFlight[url].promise;
+
+      var exportsObj = Object.create(null);
+      Object.defineProperty(exportsObj, Symbol.toStringTag, { value: 'Module' });
+      Object.defineProperty(exportsObj, '__esModule', { value: true });
+
+      var nextChain = Object.assign(Object.create(null), chain);
+      nextChain[url] = true;
+
+      var p = fetchScriptText(url).then(function (rawSource) {
+        var transformed = transformModernJsModule(rawSource);
         var fn = new AsyncFunction(
           '__slf_import',
           '__slf_exports',
           '__slf_meta',
-          transformed + '\n//# sourceURL=' + virtualUrl
+          transformed + '\n//# sourceURL=' + url
         );
         var childImport = function (childSpec) {
-          return loadModuleSafe(String(childSpec), pageBaseUrl, null);
+          return loadModuleSafe(String(childSpec), url, nextChain);
         };
-        return fn(childImport, exportsObj, { url: pageBaseUrl });
+        return fn(childImport, exportsObj, { url: url }).then(function () {
+          finalized[url] = exportsObj;
+          return exportsObj;
+        });
+      });
+
+      inFlight[url] = { promise: p, exportsObj: exportsObj };
+      return p;
+    }
+
+    function executeInlineModuleSource(inlineCode) {
+      var base = currentBaseUrl();
+      var virtualUrl = base.replace(/#.*$/, '') + '__slf_inline_mod_' + (++inlineModSeq) + '.js';
+      var exportsObj = Object.create(null);
+      var transformed = transformModernJsModule(inlineCode);
+      var fn = new AsyncFunction(
+        '__slf_import',
+        '__slf_exports',
+        '__slf_meta',
+        transformed + '\n//# sourceURL=' + virtualUrl
+      );
+      var childImport = function (childSpec) {
+        return loadModuleSafe(String(childSpec), base, null);
+      };
+      return fn(childImport, exportsObj, { url: base });
+    }
+
+    function ensureDynamicScriptObserver() {
+      if (dynamicObserverStarted || typeof g.MutationObserver !== 'function' || !doc.documentElement) return;
+      dynamicObserverStarted = true;
+      // Watch for new `<script type="module">` or `<script type="importmap">` added during Turbo Drive / SPA navigation!
+      var mo = new g.MutationObserver(function (mutations) {
+        if (!rescueActiveMode) return;
+        var foundNewScript = false;
+        for (var i = 0; i < mutations.length; i++) {
+          var added = mutations[i].addedNodes;
+          if (!added) continue;
+          for (var j = 0; j < added.length; j++) {
+            var n = added[j];
+            if (!n || n.nodeType !== 1) continue;
+            if (n.tagName === 'SCRIPT' || (n.querySelector && n.querySelector('script'))) {
+              foundNewScript = true;
+              break;
+            }
+          }
+          if (foundNewScript) break;
+        }
+        if (foundNewScript) {
+          processPendingModuleScripts('DynamicESMRescue');
+        }
+      });
+      mo.observe(doc.documentElement, { childList: true, subtree: true });
+    }
+
+    function processPendingModuleScripts(reasonTag) {
+      rescueActiveMode = true;
+      ensureDynamicScriptObserver();
+      syncAllImportMaps();
+
+      var allModScripts = doc.querySelectorAll ? doc.querySelectorAll('script[type="module"]') : [];
+      var pending = [];
+      for (var i = 0; i < allModScripts.length; i++) {
+        if (!allModScripts[i].__slfModuleProcessed) {
+          allModScripts[i].__slfModuleProcessed = true;
+          pending.push(allModScripts[i]);
+        }
       }
 
-      if (report && report.applied) {
-        report.applied.push((reasonTag || 'ESMRescue') + '(' + moduleScripts.length + ')');
-      }
+      if (pending.length > 0) {
+        if (report && report.applied) {
+          var tagLabel = (reasonTag || 'ESMRescue') + '(' + pending.length + ')';
+          if (report.applied.indexOf(tagLabel) === -1) {
+            report.applied.push(tagLabel);
+          }
+        }
 
-      var chainPromise = Promise.resolve();
-      for (var s = 0; s < moduleScripts.length; s++) {
-        (function (scriptEl, index) {
-          var src = scriptEl.src || (scriptEl.getAttribute && scriptEl.getAttribute('src'));
-          var inlineBody = !src ? scriptEl.textContent || '' : '';
-          if (!src && !inlineBody.trim()) return;
+        replayer.beginRescueWindow();
+        for (var s = 0; s < pending.length; s++) {
+          (function (scriptEl) {
+            var src = scriptEl.src || (scriptEl.getAttribute && scriptEl.getAttribute('src'));
+            var inlineBody = !src ? scriptEl.textContent || '' : '';
+            if (!src && !inlineBody.trim()) return;
 
-          chainPromise = chainPromise
-            .then(function () {
-              if (src) return loadModuleSafe(src, pageBaseUrl, null);
-              return executeInlineModuleSource(inlineBody, index);
-            })
-            .catch(function (err) {
-              if (report && report.errors) {
-                report.errors.push({
-                  type: 'ESMRescueError',
-                  message: String((err && err.message) || err).slice(0, 220),
-                  source: src || 'inline-module',
-                  line: 0
-                });
-              }
-            });
-        })(moduleScripts[s], s);
+            moduleChainPromise = moduleChainPromise
+              .then(function () {
+                if (src) return loadModuleSafe(src, currentBaseUrl(), null);
+                return executeInlineModuleSource(inlineBody);
+              })
+              .catch(function (err) {
+                if (report && report.errors) {
+                  report.errors.push({
+                    type: 'ESMRescueError',
+                    message: String((err && err.message) || err).slice(0, 220),
+                    source: src || 'inline-module',
+                    line: 0
+                  });
+                }
+              });
+          })(pending[s]);
+        }
+        moduleChainPromise = moduleChainPromise.then(function () {
+          replayer.endRescueWindow();
+        });
       }
 
       if (opts.forceTranspile && doc.querySelectorAll) {
@@ -1205,17 +1458,17 @@
 
           var failedUrl = (evt && evt.filename) || '';
           var hasModules = Boolean(doc.querySelector && doc.querySelector('script[type="module"]'));
-          if (hasModules && !esmGraphBooted) {
+          if (hasModules && !rescueActiveMode) {
             if (doc.readyState === 'loading') {
               doc.addEventListener(
                 'DOMContentLoaded',
                 function () {
-                  startEsmGraphRescue('AutoSyntaxESMRescue');
+                  processPendingModuleScripts('AutoSyntaxESMRescue');
                 },
                 { once: true }
               );
             } else {
-              startEsmGraphRescue('AutoSyntaxESMRescue');
+              processPendingModuleScripts('AutoSyntaxESMRescue');
             }
           } else if (failedUrl && /^https?:/i.test(failedUrl)) {
             rescueSingleClassicScript(failedUrl);
@@ -1228,9 +1481,9 @@
     function checkProactiveRescue() {
       var hasImportMap = Boolean(doc.querySelector && doc.querySelector('script[type="importmap"]'));
       if (hasImportMap) {
-        startEsmGraphRescue('ESM&ImportMapRescue');
+        processPendingModuleScripts('ESM&ImportMapRescue');
       } else if (opts.forceTranspile) {
-        startEsmGraphRescue('ForceTranspileRescue');
+        processPendingModuleScripts('ForceTranspileRescue');
       }
     }
 

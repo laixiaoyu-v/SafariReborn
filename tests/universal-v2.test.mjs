@@ -152,4 +152,21 @@ test('Universal Web APIs: polyfills Constructable Stylesheets, ReadableStream as
   // 5. ServiceWorker bypass
   await assert.rejects(() => fakeGlobal.navigator.serviceWorker.register('/sw.js'));
   assert.equal(unregisteredCount, 1);
+
+  // 6. iOS 15 Passkey false-positive protection (`isUserVerifyingPlatformAuthenticatorAvailable` -> false on iOS 15)
+  const ios15AuthGlobal = {
+    PublicKeyCredential: {
+      isUserVerifyingPlatformAuthenticatorAvailable: async () => true,
+      isConditionalMediationAvailable: async () => true
+    },
+    navigator: {
+      userAgent:
+        'Mozilla/5.0 (iPhone; CPU iPhone OS 15_7 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) CriOS/124.0 Mobile/15E148 Safari/604.1'
+    }
+  };
+  const authApplied = [];
+  webApis.installUniversalWebApis(ios15AuthGlobal, { enabled: true, fixJs: true, fixCss: false }, null, authApplied);
+  assert.equal(await ios15AuthGlobal.PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable(), false);
+  assert.equal(await ios15AuthGlobal.PublicKeyCredential.isConditionalMediationAvailable(), false);
+  assert.ok(authApplied.includes('PasskeyFallback(iOS15)'));
 });

@@ -1,9 +1,15 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import vm from 'node:vm';
 import { createRequire } from 'node:module';
+import { fileURLToPath } from 'node:url';
 
 const require = createRequire(import.meta.url);
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const rescue = require('../src/shared/esm-rescue.js');
+const rescueSource = fs.readFileSync(path.join(__dirname, '../src/shared/esm-rescue.js'), 'utf8');
 
 test('ESM & Safari 16.4+ syntax transpiler: converts nested class static{} blocks while binding `this` to the class', () => {
   const sample = `
@@ -70,3 +76,173 @@ test('ESM transpiler: handles back-to-back imports, named/namespace exports, and
   const lazyRes = await exportsObj.loadLazy('99');
   assert.deepEqual(lazyRes, { name: './chunk-99.js' });
 });
+
+test('GitHub 2FA "More options" & Turbo regression: replays missed DOMContentLoaded/readystatechange/load listeners and upgrades late Custom Elements', async () => {
+  // Simulates GitHub 2FA `/sessions/two-factor/webauthn` where `document.readyState` is ALREADY `complete`
+  // by the time `sessions.js` and `96683.js` (`@hotwired/turbo` + `<action-menu>`) finish async fetch & transpilation!
+  const alternativesBody = { id: 'two-factor-alternatives-body', style: { display: 'none' } };
+  let turboStage = 'initial';
+  let windowLoadFired = false;
+  const mutationCallbacks = [];
+
+  class FakeHTMLElement {
+    constructor() {
+      this.isConnected = false;
+    }
+    hasAttribute() { return false; }
+  }
+
+  const docListeners = new Map();
+  const winListeners = new Map();
+  const moduleScripts = [
+    {
+      src: 'https://github.githubassets.com/assets/sessions.js',
+      getAttribute: () => 'https://github.githubassets.com/assets/sessions.js'
+    }
+  ];
+
+  const fakeDoc = {
+    readyState: 'complete',
+    documentElement: { nodeType: 1, tagName: 'HTML', querySelectorAll: () => [] },
+    getElementById(id) {
+      return id === 'two-factor-alternatives-body' ? alternativesBody : null;
+    },
+    createElement(tag) {
+      const el = Object.create(FakeHTMLElement.prototype);
+      el.nodeType = 1;
+      el.tagName = String(tag).toUpperCase();
+      el.isConnected = false;
+      return el;
+    },
+    querySelector(sel) {
+      if (sel === 'script[type="importmap"]') {
+        return { textContent: '{"imports":{"@github/turbo":"https://github.githubassets.com/assets/turbo.js"}}' };
+      }
+      if (sel === 'script[type="module"]') return moduleScripts[0];
+      return null; // Notice `probe` for `action-menu` is NULL at define() time!
+    },
+    querySelectorAll(sel) {
+      if (sel === 'script[type="importmap"]') {
+        return [{ textContent: '{"imports":{"@github/turbo":"https://github.githubassets.com/assets/turbo.js"}}' }];
+      }
+      if (sel === 'script[type="module"]') return moduleScripts;
+      return [];
+    },
+    addEventListener(type, fn) {
+      if (!docListeners.has(type)) docListeners.set(type, []);
+      docListeners.get(type).push(fn);
+    },
+    removeEventListener() {}
+  };
+
+  const fakeGlobal = {
+    __SAFARI_REBORN_DYLIB_ISOLATED__: true,
+    URL,
+    Reflect,
+    Error,
+    Function,
+    setTimeout,
+    clearTimeout,
+    Event: class FakeEvent {
+      constructor(type, init) {
+        this.type = type;
+        this.bubbles = Boolean(init && init.bubbles);
+      }
+    },
+    HTMLElement: FakeHTMLElement,
+    Element: FakeHTMLElement,
+    HTMLFormElement: class FakeForm extends FakeHTMLElement {},
+    MutationObserver: class FakeMO {
+      constructor(cb) { mutationCallbacks.push(cb); }
+      observe() {}
+    },
+    customElements: {
+      define() {},
+      get() { return undefined; },
+      whenDefined() { return Promise.resolve(); }
+    },
+    location: { href: 'https://github.com/sessions/two-factor/webauthn', origin: 'https://github.com' },
+    fetch: async (url) => {
+      if (url.endsWith('turbo.js')) {
+        return {
+          ok: true,
+          text: async () => `
+            export function bootTurbo() {
+              document.addEventListener("readystatechange", () => {
+                if (document.readyState === "complete") globalThis.__TURBO_READY__ = true;
+              });
+            }
+          `
+        };
+      }
+      if (url.endsWith('dynamic-2fa.js')) {
+        return {
+          ok: true,
+          text: async () => `globalThis.__DYNAMIC_TURBO_SCRIPT_LOADED__ = true;`
+        };
+      }
+      return {
+        ok: true,
+        text: async () => `
+          import { bootTurbo } from "@github/turbo";
+          bootTurbo();
+          document.addEventListener("DOMContentLoaded", () => {
+            const el = document.getElementById("two-factor-alternatives-body");
+            if (el) el.style.display = "flex";
+          });
+          window.addEventListener("load", () => {
+            globalThis.__WIN_LOAD_REPLAYED__ = true;
+          });
+          class ActionMenuElement extends HTMLElement {
+            #openState = "ready";
+            getMenuState() { return this.#openState; }
+            connectedCallback() { this.wasConnected = true; }
+          }
+          customElements.define("action-menu", ActionMenuElement);
+        `
+      };
+    },
+    addEventListener(type, fn) {
+      if (!winListeners.has(type)) winListeners.set(type, []);
+      winListeners.get(type).push(fn);
+    },
+    removeEventListener() {},
+    document: fakeDoc
+  };
+  fakeGlobal.window = fakeGlobal;
+  fakeGlobal.globalThis = fakeGlobal;
+
+  const ctx = vm.createContext(fakeGlobal);
+  vm.runInContext(rescueSource, ctx);
+
+  const report = { applied: [], errors: [] };
+  ctx.__SafariRebornEsmRescue__.bootEsmRescueIfNeeded(ctx, report, { forceTranspile: true });
+
+  await new Promise((r) => setTimeout(r, 40));
+
+  // 1. `#two-factor-alternatives-body` is no longer `display: none` ("More options" is no longer blank!)
+  assert.equal(alternativesBody.style.display, 'flex');
+  // 2. `@hotwired/turbo` `readystatechange` and `window.load` late listeners replayed cleanly!
+  assert.equal(fakeGlobal.__TURBO_READY__, true);
+  assert.equal(fakeGlobal.__WIN_LOAD_REPLAYED__, true);
+
+  // 3. `<action-menu>` defined while `probe === null` still upgrades newly created elements with `#private` fields!
+  const menuEl = fakeDoc.createElement('action-menu');
+  assert.equal(menuEl.getMenuState(), 'ready');
+  assert.equal(Boolean(menuEl.wasConnected), false, 'connectedCallback not called while detached');
+
+  // 4. Dynamic `<script type="module">` added during Turbo navigation executes automatically!
+  const dynScript = {
+    nodeType: 1,
+    tagName: 'SCRIPT',
+    src: 'https://github.githubassets.com/assets/dynamic-2fa.js',
+    getAttribute: () => 'https://github.githubassets.com/assets/dynamic-2fa.js'
+  };
+  moduleScripts.push(dynScript);
+  for (const cb of mutationCallbacks) {
+    cb([{ addedNodes: [dynScript] }]);
+  }
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(fakeGlobal.__DYNAMIC_TURBO_SCRIPT_LOADED__, true);
+});
+

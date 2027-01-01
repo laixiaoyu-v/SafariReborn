@@ -450,6 +450,34 @@
     } catch (_) {}
   }
 
+  /**
+   * iOS 15 Truthful Passkey / Platform Authenticator Capability Fix:
+   * Synced Passkeys (iCloud Keychain Passkeys) were introduced in iOS 16.0 and do NOT exist on iOS 15,
+   * nor can third-party WKWebView browsers on iOS 15 perform platform passkey ceremonies.
+   * However, iOS 15 WKWebView falsely resolves `PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable()`
+   * to `true`, causing GitHub, Microsoft, Google, Discord, etc. to trap users on an unusable "Use passkey" 2FA screen
+   * instead of TOTP Authenticator App / SMS / Hardware Security Key!
+   */
+  function installIos15PasskeyCapabilityFix(g, applied) {
+    if (!g.navigator || !g.PublicKeyCredential) return;
+    var ua = String(g.navigator.userAgent || '');
+    var m = ua.match(/(?:iPhone OS|CPU OS)\s+(\d+)_/);
+    var major = m ? parseInt(m[1], 10) : 0;
+    if (!(major > 0 && major < 16) && !g.__SLF_FORCE_IOS15_WEBAUTHN__) return;
+
+    try {
+      g.PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable =
+        function isUserVerifyingPlatformAuthenticatorAvailable() {
+          return Promise.resolve(false);
+        };
+      g.PublicKeyCredential.isConditionalMediationAvailable =
+        function isConditionalMediationAvailable() {
+          return Promise.resolve(false);
+        };
+      applied.push('PasskeyFallback(iOS15)');
+    } catch (_) {}
+  }
+
   function installUniversalWebApis(g, options, transformCssFn, applied) {
     var list = applied || [];
     var opts = options || {};
@@ -462,6 +490,7 @@
       installConstructableStylesheets(g, transformCssFn, list);
     }
     if (opts.fixJs !== false) {
+      installIos15PasskeyCapabilityFix(g, list);
       installStreamingAsyncIterator(g, list);
       installSchedulerAndLocks(g, list);
       installScreenOrientationAndInternals(g, list);
