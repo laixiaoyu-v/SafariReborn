@@ -1283,16 +1283,27 @@
     }
 
     function clearRescuedSyntaxError(scriptUrl) {
-      if (!report || !Array.isArray(report.errors)) return;
-      var before = report.errors.length;
-      report.errors = report.errors.filter(function (e) {
-        if (!e || e.type !== 'Syntax/RegExp') return true;
-        if (!scriptUrl) return false;
-        return e.source !== scriptUrl;
-      });
-      if (report.errors.length !== before && doc.dispatchEvent && typeof g.CustomEvent === 'function') {
+      if (report && Array.isArray(report.errors)) {
+        var before = report.errors.length;
+        report.errors = report.errors.filter(function (e) {
+          if (!e || e.type !== 'Syntax/RegExp') return true;
+          if (!scriptUrl || scriptUrl === '*') return false;
+          return e.source !== scriptUrl;
+        });
+        if (report.errors.length !== before && doc.dispatchEvent && typeof g.CustomEvent === 'function') {
+          try {
+            doc.dispatchEvent(new g.CustomEvent('__SafariLegacyFixPing__'));
+          } catch (_) {}
+        }
+      }
+      // Also notify pageWorld when rescue ran inside isolatedWorld so the UI pill clears!
+      if (g.__SAFARI_REBORN_DYLIB_ISOLATED__ && doc.dispatchEvent && typeof g.CustomEvent === 'function') {
         try {
-          doc.dispatchEvent(new g.CustomEvent('__SafariLegacyFixPing__'));
+          doc.dispatchEvent(
+            new g.CustomEvent('__SafariRebornIsolatedClearErrors__', {
+              detail: JSON.stringify({ url: scriptUrl || '*' })
+            })
+          );
         } catch (_) {}
       }
     }
@@ -1489,6 +1500,12 @@
         }
         moduleChainPromise = moduleChainPromise.then(function () {
           replayer.endRescueWindow();
+          clearRescuedSyntaxError('*');
+          // Dismiss chunk-rescue fallback banner (e.g. api.hoody.com `#hub-chunk-rescue`) once Hub boots cleanly
+          try {
+            var chunkBanner = doc.getElementById && doc.getElementById('hub-chunk-rescue');
+            if (chunkBanner && chunkBanner.remove) chunkBanner.remove();
+          } catch (_) {}
         });
       }
 

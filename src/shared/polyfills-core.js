@@ -1091,11 +1091,20 @@
             }
             replacementStyle.textContent = rebased;
 
+            // Insert at exact position of `<link>` to preserve cascade order,
+            // BUT verify `replacementStyle.sheet` wasn't blocked by `CSP: style-src 'self'` before disabling `<link>`!
             if (link.parentNode.insertBefore) {
               link.parentNode.insertBefore(replacementStyle, link.nextSibling || null);
             } else {
               link.parentNode.appendChild(replacementStyle);
             }
+
+            if (replacementStyle.sheet === null) {
+              // Page CSP (`style-src 'self'`) blocked inline `<style>` — keep original `<link>` intact so page doesn't lose all CSS!
+              if (replacementStyle.remove) replacementStyle.remove();
+              return;
+            }
+
             link.disabled = true;
             if (link.remove) link.remove();
 

@@ -1,6 +1,6 @@
 {
   "name": "safari-reborn-chrome-dylib",
-  "version": "2.4.0",
+  "version": "2.4.1",
   "description": "SafariReborn.dylib — Universal WebKit Modernization Tweak for Chrome iOS on iOS 15 (TrollStore + TrollFools)",
   "private": true,
   "scripts": {

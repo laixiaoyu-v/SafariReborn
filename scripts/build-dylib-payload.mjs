@@ -158,6 +158,21 @@ ${panelCode}
       true
     );
 
+    document.addEventListener('__SafariRebornIsolatedClearErrors__', function (evt) {
+      try {
+        var payload = JSON.parse((evt && evt.detail) || '{}');
+        var url = payload.url || '*';
+        if (report && Array.isArray(report.errors)) {
+          report.errors = report.errors.filter(function (e) {
+            if (!e || e.type !== 'Syntax/RegExp') return true;
+            if (url === '*') return false;
+            return e.source !== url;
+          });
+          document.dispatchEvent(new CustomEvent('__SafariLegacyFixPing__'));
+        }
+      } catch (_) {}
+    });
+
     document.addEventListener('__SafariRebornIsolatedReport__', function (evt) {
       try {
         var iso = JSON.parse((evt && evt.detail) || '{}');
@@ -249,11 +264,7 @@ ${esmRescueCode}
     if (root && root.getAttribute('data-slf-esm-owner') === 'page') {
       return;
     }
-    var hasImportMap = Boolean(document.querySelector && document.querySelector('script[type="importmap"]'));
     var hadSyntaxCrash = Boolean(root && root.getAttribute('data-slf-syntax-crash'));
-    if (!hasImportMap && !hadSyntaxCrash && !siteCfg.forceTranspile) {
-      return;
-    }
     if (root) {
       root.setAttribute('data-slf-esm-owner', 'isolated');
     }
@@ -278,6 +289,7 @@ ${esmRescueCode}
     }
 
     if (window.__SafariRebornEsmRescue__) {
+      // Always install isolatedWorld rescue so late async module SyntaxErrors (after DOMContentLoaded) are caught too!
       var effectiveOpts = {
         forceTranspile: Boolean(siteCfg.forceTranspile || hadSyntaxCrash)
       };

@@ -201,3 +201,180 @@ test('Chrome iOS v2.0 dual-world auto-rescue: rescues non-importmap Vite/Next.js
   rescuedModuleExecuted = Boolean(vm.runInContext('globalThis.__VITE_BOOTED__', isoCtx));
   assert.equal(rescuedModuleExecuted, true, 'Vite bundle with lookbehind & static{} transpiled and booted automatically!');
 });
+
+test('api.hoody.com strict CSP regression: preserves <link> when style-src blocks inline <style>, catches late module SyntaxError in isolatedWorld, and clears pageWorld error pill', async () => {
+  const pageCode = fs.readFileSync(path.join(genDir, 'payload-page.js'), 'utf8');
+  const isoCode = fs.readFileSync(path.join(genDir, 'payload-isolated.js'), 'utf8');
+
+  const rootAttrs = new Map();
+  const docCaptureListeners = [];
+  const docBubbleListeners = [];
+  const customEventListeners = new Map();
+  const isoErrorListeners = [];
+  const pageErrorListeners = [];
+
+  let linkRemoved = false;
+  let linkDisabled = false;
+  const mockLink = {
+    tagName: 'LINK',
+    disabled: false,
+    href: 'https://api.hoody.com/auth/hub/assets/boot-D08Uvt4w.css',
+    getAttribute(k) {
+      if (k === 'rel') return 'stylesheet';
+      if (k === 'href') return this.href;
+      return null;
+    },
+    parentNode: {
+      insertBefore() {},
+      appendChild() {}
+    },
+    remove() { linkRemoved = true; }
+  };
+
+  const sharedDoc = {
+    readyState: 'loading',
+    documentElement: {
+      style: { setProperty() {} },
+      setAttribute(k, v) { rootAttrs.set(k, String(v)); },
+      getAttribute(k) { return rootAttrs.has(k) ? rootAttrs.get(k) : null; },
+      appendChild() {}
+    },
+    body: { appendChild() {} },
+    createElement(tag) {
+      const t = String(tag).toUpperCase();
+      return {
+        tagName: t,
+        // Simulate `CSP: style-src 'self'` blocking inline `<style>` so `.sheet === null`!
+        sheet: t === 'STYLE' ? null : undefined,
+        style: {},
+        classList: { add() {}, remove() {}, contains() { return false; } },
+        setAttribute() {},
+        removeAttribute() {},
+        appendChild() {},
+        addEventListener() {},
+        querySelector() { return null; },
+        getElementById() { return { addEventListener() {}, checked: true }; },
+        remove() {}
+      };
+    },
+    querySelector(sel) {
+      if (sel === 'script[type="importmap"]') return null;
+      if (sel === 'script[type="module"]') return { src: 'https://api.hoody.com/auth/hub/assets/index.js' };
+      return null;
+    },
+    querySelectorAll(sel) {
+      if (sel.includes('link')) return [mockLink];
+      if (sel === 'script[type="module"]') {
+        return [{ src: 'https://api.hoody.com/auth/hub/assets/index.js', getAttribute: () => 'https://api.hoody.com/auth/hub/assets/index.js' }];
+      }
+      return [];
+    },
+    addEventListener(type, fn, useCapture) {
+      if (type === 'DOMContentLoaded') {
+        if (useCapture === true) docCaptureListeners.push(fn);
+        else docBubbleListeners.push(fn);
+      } else {
+        if (!customEventListeners.has(type)) customEventListeners.set(type, []);
+        customEventListeners.get(type).push(fn);
+      }
+    },
+    dispatchEvent(evt) {
+      for (const fn of customEventListeners.get(evt.type) || []) fn(evt);
+    }
+  };
+
+  class FakeElement {
+    matches() { return false; }
+    closest() { return null; }
+  }
+  class FakeHTMLElement extends FakeElement {}
+  class FakeHTMLFormElement extends FakeHTMLElement {}
+
+  const pageCtx = vm.createContext({
+    URL,
+    AbortController,
+    AbortSignal,
+    setTimeout,
+    clearTimeout,
+    Element: FakeElement,
+    HTMLElement: FakeHTMLElement,
+    HTMLFormElement: FakeHTMLFormElement,
+    CustomEvent: class CustomEvent {
+      constructor(type, init) { this.type = type; this.detail = init && init.detail; }
+    },
+    Function: Object.assign(
+      function BlockedFunction() { throw new EvalError('CSP'); },
+      { prototype: Function.prototype }
+    ),
+    fetch: async () => ({
+      ok: true,
+      text: async () => '.card { container-type: inline-size; color: light-dark(#000, #fff); }'
+    }),
+    location: { hostname: 'api.hoody.com', href: 'https://api.hoody.com/auth/home', origin: 'https://api.hoody.com', hash: '', reload() {} },
+    navigator: {
+      userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 15_7 like Mac OS X) CriOS/124.0 Mobile/15E148 Safari/604.1'
+    },
+    localStorage: { getItem() { return null; }, setItem() {} },
+    addEventListener(type, fn) {
+      if (type === 'error') pageErrorListeners.push(fn);
+    },
+    document: sharedDoc
+  });
+  pageCtx.window = pageCtx;
+  pageCtx.self = pageCtx;
+  pageCtx.top = pageCtx;
+
+  const isoCtx = vm.createContext({
+    URL,
+    AbortController,
+    AbortSignal,
+    setTimeout,
+    clearTimeout,
+    CustomEvent: pageCtx.CustomEvent,
+    fetch: async () => ({
+      ok: true,
+      text: async () => 'class HubBoot { static { globalThis.__HOODY_HUB_BOOTED__ = true; } }'
+    }),
+    location: pageCtx.location,
+    navigator: pageCtx.navigator,
+    localStorage: pageCtx.localStorage,
+    addEventListener(type, fn) {
+      if (type === 'error') isoErrorListeners.push(fn);
+    },
+    document: sharedDoc
+  });
+  isoCtx.window = isoCtx;
+  isoCtx.self = isoCtx;
+  isoCtx.top = isoCtx;
+
+  vm.runInContext(pageCode, pageCtx);
+  vm.runInContext(isoCode, isoCtx);
+
+  // Fire DOMContentLoaded BEFORE the async module throws SyntaxError!
+  sharedDoc.readyState = 'interactive';
+  for (const fn of docCaptureListeners) fn();
+  for (const fn of docBubbleListeners) fn();
+
+  // Wait for CSS fetch attempt
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(linkRemoved, false, 'Original <link> MUST NOT be removed when style-src blocks inline <style>');
+  assert.equal(mockLink.disabled, false, 'Original <link> MUST remain enabled');
+
+  // Now simulate late async module SyntaxError AFTER DOMContentLoaded!
+  const errEvt = {
+    message: 'SyntaxError: Invalid regular expression: invalid group specifier name',
+    filename: 'https://api.hoody.com/auth/hub/assets/boot.js',
+    lineno: 1
+  };
+  for (const fn of pageErrorListeners) fn(errEvt);
+  for (const fn of isoErrorListeners) fn(errEvt);
+
+  await new Promise((r) => setTimeout(r, 35));
+  assert.equal(vm.runInContext('globalThis.__HOODY_HUB_BOOTED__', isoCtx), true, 'Late module SyntaxError rescued by isolatedWorld');
+  assert.equal(
+    vm.runInContext('window.__SAFARI_LEGACY_FIX_REPORT__.errors.length', pageCtx),
+    0,
+    'Cross-world clear event removes stale SyntaxError from pageWorld report'
+  );
+});
+

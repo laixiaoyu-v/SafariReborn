@@ -37,6 +37,36 @@
       g.location.reload();
     }
 
+    var shadowStyleBlocked = false;
+
+    function applyInlineFallbackStyles() {
+      if (!shadowStyleBlocked || !shadow) return;
+      var fabEl = shadow.querySelector ? shadow.querySelector('.fab') : null;
+      if (fabEl) {
+        fabEl.style.cssText =
+          'position:fixed;right:10px;bottom:74px;width:32px;height:32px;border-radius:16px;background:rgba(0,122,255,0.85);color:#fff;font-size:15px;display:flex;align-items:center;justify-content:center;box-shadow:0 2px 10px rgba(0,0,0,0.22);pointer-events:auto;opacity:0.55;z-index:2147483647;';
+      }
+      var pillEl = shadow.querySelector ? shadow.querySelector('.pill') : null;
+      if (pillEl) {
+        var isOpen = pillEl.classList && pillEl.classList.contains('show');
+        pillEl.style.cssText =
+          'position:fixed;left:50%;bottom:16px;transform:translateX(-50%);background:rgba(28,28,30,0.92);color:#fff;padding:8px 14px;border-radius:999px;font-size:12px;font-family:-apple-system,sans-serif;box-shadow:0 4px 16px rgba(0,0,0,0.28);pointer-events:auto;align-items:center;gap:8px;white-space:nowrap;max-width:92vw;z-index:2147483647;display:' +
+          (isOpen ? 'inline-flex;' : 'none;');
+      }
+      var bdEl = shadow.querySelector ? shadow.querySelector('.backdrop') : null;
+      if (bdEl) {
+        var bdOpen = bdEl.classList && bdEl.classList.contains('open');
+        bdEl.style.cssText =
+          'position:fixed;top:0;left:0;right:0;bottom:0;background:rgba(0,0,0,0.45);align-items:flex-end;justify-content:center;pointer-events:auto;font-family:-apple-system,sans-serif;z-index:2147483647;display:' +
+          (bdOpen ? 'flex;' : 'none;');
+      }
+      var sheetEl = shadow.querySelector ? shadow.querySelector('.sheet') : null;
+      if (sheetEl) {
+        sheetEl.style.cssText =
+          'width:100%;max-width:460px;background:#f2f2f7;color:#1c1c1e;border-radius:18px 18px 0 0;padding:16px;max-height:82vh;overflow-y:auto;box-sizing:border-box;';
+      }
+    }
+
     function ensureShadowRoot() {
       if (shadow) {
         var curTarget = doc.body || doc.documentElement;
@@ -97,6 +127,10 @@
         var target = doc.body || doc.documentElement;
         if (target && hostEl.parentNode !== target) {
           target.appendChild(hostEl);
+        }
+        if (style.sheet === null) {
+          shadowStyleBlocked = true;
+          applyInlineFallbackStyles();
         }
       };
       mountHost();
@@ -174,10 +208,12 @@
       });
 
       root.appendChild(backdrop);
+      applyInlineFallbackStyles();
 
       root.getElementById('slfClose').addEventListener('click', function () {
         panelVisible = false;
         backdrop.classList.remove('open');
+        applyInlineFallbackStyles();
       });
 
       root.getElementById('slfSave').addEventListener('click', function () {
@@ -236,6 +272,7 @@
         });
       }
       pill.classList.add('show');
+      applyInlineFallbackStyles();
     }
 
     // Mount floating gear icon as soon as DOM is ready so user has a direct 1-tap entry
