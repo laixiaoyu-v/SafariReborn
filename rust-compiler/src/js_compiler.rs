@@ -6,7 +6,7 @@ use swc_ecma_codegen::{text_writer::JsWriter, Config as CodegenConfig, Emitter, 
 use swc_ecma_parser::lexer::Lexer;
 use swc_ecma_parser::{EsSyntax, Parser, StringInput, Syntax};
 use swc_ecma_transforms_base::resolver;
-use swc_ecma_transforms_compat::es2022::{private_in_object, static_blocks};
+use swc_ecma_compat_es2022::{private_in_object, static_blocks};
 use swc_ecma_visit::{Visit, VisitMut, VisitMutWith, VisitWith};
 
 fn count_capturing_groups(slice: &str) -> usize {

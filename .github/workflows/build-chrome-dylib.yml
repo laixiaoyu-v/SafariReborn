@@ -71,6 +71,7 @@ jobs:
             -O2 \
             -Wall -Wextra -Wno-unused-parameter \
             -Wl,-dead_strip \
+            -Wl,-exported_symbol,"_OBJC_*" \
             -install_name "@rpath/SafariReborn.dylib" \
             -lz \
             -lresolv \
@@ -83,6 +84,9 @@ jobs:
             rust-compiler/target/aarch64-apple-ios/release/libsafarireborn_compiler.a \
             -o "dist/SafariReborn.dylib"
 
+          echo "=== Before strip -x ==="
+          ls -lh "dist/SafariReborn.dylib"
+          xcrun --sdk iphoneos strip -x "dist/SafariReborn.dylib"
           ldid -S "dist/SafariReborn.dylib"
 
           echo "=== Mach-O File Info ==="

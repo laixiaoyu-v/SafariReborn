@@ -1,6 +1,6 @@
 [package]
 name = "safarireborn_compiler"
-version = "3.0.1"
+version = "3.0.2"
 edition = "2021"
 description = "Native ARM64 Safari 15 AST Compiler (SWC + LightningCSS) for SafariReborn Chrome iOS Dylib"
 
@@ -16,13 +16,13 @@ swc_ecma_parser = "48.1.2"
 swc_ecma_visit = "31.0.0"
 swc_ecma_codegen = "34.0.2"
 swc_ecma_transforms_base = "52.0.5"
-swc_ecma_transforms_compat = "60.0.3"
+swc_ecma_compat_es2022 = "56.0.4"
 lightningcss = { version = "1.0.0-alpha.72", default-features = false }
 url = "2.5"
 
 [profile.release]
-opt-level = 2
-lto = "thin"
-codegen-units = 16
+opt-level = "s"
+lto = true
+codegen-units = 1
 panic = "abort"
 strip = true
