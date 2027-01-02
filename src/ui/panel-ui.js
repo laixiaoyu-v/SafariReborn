@@ -196,8 +196,8 @@
         '<div class="sheet">' +
           '<div class="hdr">' +
             '<div>' +
-              '<div class="title">SafariReborn 全量内核增强 v2.0</div>' +
-              '<div class="sub">' + (g.location.hostname || '本地页面') + ' · 内置 core-js 全家桶 + 通用编译器</div>' +
+              '<div class="title">SafariReborn 原生内核增强 v3.0</div>' +
+              '<div class="sub">' + (g.location.hostname || '本地页面') + ' · 内置 Rust (SWC + LightningCSS) 原生编译器</div>' +
             '</div>' +
             '<button class="close-btn" id="slfClose">关闭</button>' +
           '</div>' +
@@ -363,7 +363,7 @@
 
     // Expose programmatic API for verification page & console
     g.__SafariReborn__ = {
-      version: '1.1.0',
+      version: '3.0.0',
       report: report,
       config: currentConfig,
       openPanel: openPanel

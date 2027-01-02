@@ -7,17 +7,7 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const rootDir = path.resolve(__dirname, '..');
 
 function buildDylibPayloads() {
-  // 0. Industrial-strength `core-js-bundle` (400+ ES2015–ES2025/ESNext built-ins & proposals!)
-  const coreJsBundlePath = path.join(rootDir, 'node_modules/core-js-bundle/minified.js');
-  if (!fs.existsSync(coreJsBundlePath)) {
-    throw new Error('Missing node_modules/core-js-bundle/minified.js — run `npm install` first.');
-  }
-  const coreJsMinified = fs
-    .readFileSync(coreJsBundlePath, 'utf8')
-    .replace(/\/\/# sourceMappingURL=.*$/m, '')
-    .trim();
-
-  // 0b. Embedded `@jsquash/avif` WASM decoder (zlib-compressed into `__TEXT,__const`, loaded lazily over IPC!)
+  // Embedded `@jsquash/avif` WASM decoder (zlib-compressed into `__TEXT,__const`, loaded lazily over IPC!)
   const avifGluePath = path.join(rootDir, 'node_modules/@jsquash/avif/codec/dec/avif_dec.js');
   const avifWasmPath = path.join(rootDir, 'node_modules/@jsquash/avif/codec/dec/avif_dec.wasm');
   if (!fs.existsSync(avifGluePath) || !fs.existsSync(avifWasmPath)) {
@@ -33,29 +23,37 @@ function buildDylibPayloads() {
   const rawAvifWasm = fs.readFileSync(avifWasmPath);
   const compressedAvifWasm = zlib.deflateSync(rawAvifWasm, { level: 9 });
 
-  const cssUniversalCode = fs
-    .readFileSync(path.join(rootDir, 'src/shared/css-universal.js'), 'utf8')
-    .trim();
-  const webApisUniversalCode = fs
-    .readFileSync(path.join(rootDir, 'src/shared/web-apis-universal.js'), 'utf8')
-    .trim();
-  const avifUniversalCode = fs
-    .readFileSync(path.join(rootDir, 'src/shared/avif-universal.js'), 'utf8')
-    .trim();
-  const coreCode = fs
-    .readFileSync(path.join(rootDir, 'src/shared/polyfills-core.js'), 'utf8')
-    .trim();
-  const esmRescueCode = fs
-    .readFileSync(path.join(rootDir, 'src/shared/esm-rescue.js'), 'utf8')
-    .trim();
-  const panelCode = fs
-    .readFileSync(path.join(rootDir, 'src/ui/panel-ui.js'), 'utf8')
-    .trim();
+  const stripCommentBlocks = (s) =>
+    s
+      .replace(/\/\*\*[\s\S]*?\*\//g, '')
+      .replace(/^[ \t]*\/\/[^\n]*$/gm, '')
+      .replace(/^[ \t]+/gm, '')
+      .replace(/\n{2,}/g, '\n')
+      .trim();
 
-  // 1. Unified Page World Script (`WKContentWorld.pageWorld` at `AtDocumentStart`, all frames)
-  // Uses `__safariRebornPageEval` Objective-C `evaluateJavaScript:inContentWorld:pageWorld` bridge whenever
-  // a strict-CSP site blocks `AsyncFunction` / `eval`, so 100% of rescued modules & scripts run natively in `pageWorld`!
-  const pageWorldScript = `/*__SLF_PAGE_V25__*/(function () {
+  const cssUniversalCode = stripCommentBlocks(
+    fs.readFileSync(path.join(rootDir, 'src/shared/css-universal.js'), 'utf8')
+  );
+  const webApisUniversalCode = stripCommentBlocks(
+    fs.readFileSync(path.join(rootDir, 'src/shared/web-apis-universal.js'), 'utf8')
+  );
+  const avifUniversalCode = stripCommentBlocks(
+    fs.readFileSync(path.join(rootDir, 'src/shared/avif-universal.js'), 'utf8')
+  );
+  const coreCode = stripCommentBlocks(
+    fs.readFileSync(path.join(rootDir, 'src/shared/polyfills-core.js'), 'utf8')
+  );
+  const esmRescueCode = stripCommentBlocks(
+    fs.readFileSync(path.join(rootDir, 'src/shared/esm-rescue.js'), 'utf8')
+  );
+  const panelCode = stripCommentBlocks(
+    fs.readFileSync(path.join(rootDir, 'src/ui/panel-ui.js'), 'utf8')
+  );
+
+  // 1. Slimmed Page World Script (`WKContentWorld.pageWorld` at `AtDocumentStart`, all frames)
+  // Zero `core-js-bundle` prototype hijacking! Native `Promise`, `JSON`, `Symbol`, and `URL` stay 100% C++ fast-path,
+  // while heavy JS/ESM & CSS AST lowering runs off-main-thread inside the embedded ARM64 Rust (SWC + LightningCSS) engine!
+  const pageWorldScript = `/*__SLF_PAGE_V30__*/(function () {
   'use strict';
   if (window.__SAFARI_REBORN_DYLIB_PAGE__) return;
   window.__SAFARI_REBORN_DYLIB_PAGE__ = true;
@@ -88,17 +86,9 @@ function buildDylibPayloads() {
     }
   } catch (_) {}
 
-  var coreJsLoaded = false;
-  if (siteCfg.enabled && siteCfg.fixJs !== false) {
-    try {
-${coreJsMinified}
-      coreJsLoaded = true;
-    } catch (_) {}
-  }
-
   window.__SAFARI_LEGACY_FIX_AUTO_RUN__ = false;
 
-  // --- Universal CSS Compiler ---
+  // --- Universal CSS Fallback Compiler ---
 ${cssUniversalCode}
 
   // --- Universal AVIF Image Compatibility ---
@@ -107,10 +97,10 @@ ${avifUniversalCode}
   // --- Universal Modern Web & DOM APIs ---
 ${webApisUniversalCode}
 
-  // --- Core Polyfills & External CSS Media-Range Compiler ---
+  // --- Non-Invasive ES2022–2025 Polyfills & Native _WKUserStyleSheet CSS Coordinator ---
 ${coreCode}
 
-  // --- Universal JS Syntax & ESM Auto-Rescue (Direct pageWorld execution via Native C++ PageEval bridge!) ---
+  // --- Native Rust SWC ESM & Syntax Rescue Coordinator ---
 ${esmRescueCode}
 
   // --- Shadow DOM Control Panel & Floating Gear ---
@@ -121,8 +111,15 @@ ${panelCode}
     ? factory.installLegacyFixes(window, siteCfg)
     : { installed: false, applied: [], errors: [] };
 
-  if (coreJsLoaded && report && Array.isArray(report.applied)) {
-    report.applied.unshift('core-js(ES2025+)');
+  if (
+    siteCfg.enabled &&
+    report &&
+    Array.isArray(report.applied) &&
+    window.webkit &&
+    window.webkit.messageHandlers &&
+    window.webkit.messageHandlers.__safariRebornCompiler
+  ) {
+    report.applied.unshift('Rust(SWC+LightningCSS)');
   }
 
   if (siteCfg.enabled && window.__SafariRebornAvif__) {
@@ -152,7 +149,7 @@ ${panelCode}
 })();`;
 
   // 2. Ultra-Lightweight Isolated World Worker (15 KB! Dedicated solely to lazy WASM AVIF software decoding!)
-  const isolatedWorldScript = `/*__SLF_ISO_V25__*/(function () {
+  const isolatedWorldScript = `/*__SLF_ISO_V30__*/(function () {
   'use strict';
   if (window.__SAFARI_REBORN_DYLIB_ISOLATED__) return;
   window.__SAFARI_REBORN_DYLIB_ISOLATED__ = true;

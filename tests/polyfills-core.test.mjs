@@ -339,3 +339,124 @@ test('GitHub Primer CSS regression on iOS 15.7: compiles @media range syntax, ca
   assert.match(out, /\[popover\]\.\\:popover-open\{display:block\}/);
 });
 
+test('core-js-free ES2024+ built-ins & CSP _WKUserStyleSheet CSS bridge: polyfills Array.fromAsync, String well-formed, Intl.Segmenter fallback, and injects ordered CSS under style-src self without removing <link>', async () => {
+  const compilerMessages = [];
+  let link1Removed = false;
+  let link2Removed = false;
+
+  const link1 = {
+    tagName: 'LINK',
+    disabled: false,
+    href: 'https://api.hoody.com/auth/hub-fonts.css',
+    sheet: {},
+    getAttribute(k) { return k === 'rel' ? 'stylesheet' : k === 'href' ? this.href : null; },
+    addEventListener() {},
+    remove() { link1Removed = true; },
+    parentNode: { appendChild() {}, insertBefore() {} }
+  };
+  const link2 = {
+    tagName: 'LINK',
+    disabled: false,
+    href: 'https://api.hoody.com/auth/hub/assets/boot-D08Uvt4w.css',
+    sheet: {},
+    getAttribute(k) { return k === 'rel' ? 'stylesheet' : k === 'href' ? this.href : null; },
+    addEventListener() {},
+    remove() { link2Removed = true; },
+    parentNode: { appendChild() {}, insertBefore() {} }
+  };
+
+  const fakeDoc = {
+    readyState: 'complete',
+    head: {
+      appendChild() {},
+      insertBefore() {}
+    },
+    documentElement: { style: { setProperty() {} }, appendChild() {} },
+    createElement(tag) {
+      return {
+        tagName: String(tag).toUpperCase(),
+        // Simulate CSP `style-src 'self'` rejecting inline `<style>`
+        sheet: null,
+        style: {},
+        setAttribute() {},
+        remove() {}
+      };
+    },
+    getElementById() { return null; },
+    querySelectorAll(sel) {
+      if (sel.includes('link')) return [link1, link2];
+      return [];
+    },
+    addEventListener() {},
+    dispatchEvent() {}
+  };
+
+  const ctx = createIos15_7Context({
+    location: { href: 'https://api.hoody.com/auth/home', origin: 'https://api.hoody.com' },
+    document: fakeDoc,
+    fetch: async (url) => ({
+      ok: true,
+      text: async () => `/* ${url} */ @container window (width>=360px) { .shell { color: color-mix(in srgb, #fff 80%, #000); } }`
+    }),
+    webkit: {
+      messageHandlers: {
+        __safariRebornCompiler: {
+          postMessage: async (req) => {
+            compilerMessages.push(req);
+            if (req.cmd === 'compileCss') {
+              return { ok: true, injectedViaUserStyleSheet: true, changed: true };
+            }
+            return { ok: true };
+          }
+        }
+      }
+    }
+  });
+
+  vm.runInContext(
+    `
+    delete Array.fromAsync;
+    delete String.prototype.isWellFormed;
+    delete String.prototype.toWellFormed;
+    delete Intl.Segmenter;
+    `,
+    ctx
+  );
+
+  vm.runInContext('__SafariLegacyFixFactory__.installLegacyFixes(globalThis, {})', ctx);
+  await new Promise((r) => setTimeout(r, 40));
+
+  // 1. Verify ES2024+ built-ins without core-js
+  const asyncArr = await vm.runInContext(
+    `Array.fromAsync((async function*(){ yield 2; yield 4; })(), x => x * 10)`,
+    ctx
+  );
+  assert.deepEqual(Array.from(asyncArr), [20, 40]);
+
+  const wf = vm.runInContext(
+    `({ ok: "abc".isWellFormed(), bad: "\\uD800".isWellFormed(), fixed: "\\uD800".toWellFormed() })`,
+    ctx
+  );
+  assert.equal(wf.ok, true);
+  assert.equal(wf.bad, false);
+  assert.equal(wf.fixed, '\uFFFD');
+
+  const segs = vm.runInContext(
+    `Array.from(new Intl.Segmenter("en", { granularity: "grapheme" }).segment("hi!"), s => s.segment)`,
+    ctx
+  );
+  assert.deepEqual(Array.from(segs), ['h', 'i', '!']);
+
+  // 2. Verify ordered `_WKUserStyleSheet` bridge calls under `CSP: style-src 'self'`
+  const cssReqs = compilerMessages.filter((m) => m.cmd === 'compileCss');
+  assert.equal(cssReqs.length, 2, 'Both external stylesheets compiled via native bridge under style-src self');
+  assert.equal(cssReqs[0].url, 'https://api.hoody.com/auth/hub-fonts.css');
+  assert.equal(cssReqs[1].url, 'https://api.hoody.com/auth/hub/assets/boot-D08Uvt4w.css');
+  assert.equal(cssReqs[0].cspBlocked, true);
+  assert.equal(link1.disabled, true, 'Original <link> disabled after _WKUserStyleSheet Author-level injection');
+  assert.equal(link2.disabled, true, 'Second <link> disabled in DOM order');
+  assert.equal(link1Removed, false, '<link> element must stay in DOM so Vite __vitePreload querySelector deduplication does not loop');
+  assert.equal(link2Removed, false);
+});
+
+

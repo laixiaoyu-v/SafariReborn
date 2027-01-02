@@ -10,19 +10,19 @@
 
 ## 一、 核心兼容与修复能力
 
-### 1. 工业级 JavaScript 标准库全量内置 (`core-js` 3.52+)
-- 直接在二进制内存段内嵌完整的 `core-js-bundle`，在网页第一行代码运行前（`AtDocumentStart`）同步补齐 **ES2015 – ES2025 / ESNext 全部 400+ 个标准内置方法与最新提案**（如 `Array.prototype.toSorted / toReversed / toSpliced / with`、`Array.fromAsync`、`Object.groupBy`、`Map.groupBy`、`Promise.withResolvers`、`Promise.try`、`Set` 集合运算、`Iterator` 链式辅助方法、`URL.canParse / parse`、`RegExp.escape` 等），原生已存在的方法绝不重复覆盖。
+### 1. 内置原生 ARM64 Rust 语法树编译器 (`SWC` + `LightningCSS`) + 零侵入标准库补齐
+- **彻底剥离 `core-js` 原型链劫持**：绝不覆盖 iOS 15 原生极速 C++ 实现的 `Promise`、`JSON`、`Symbol`、`URL`，仅以零侵入方式按需补齐 `Array.prototype.toSorted / toReversed / toSpliced / with`、`Array.fromAsync`、`Object.groupBy`、`Map.groupBy`、`Promise.withResolvers`、`Promise.try`、`Set` 集合运算、`Iterator` 链式辅助方法、`String.prototype.isWellFormed / toWellFormed`、`RegExp.escape` 等新标准方法。
+- **多线程后台 AST 编译 + 64MB `NSCache` 内存缓存**：在 `.dylib` 内直接静态链接 `aarch64-apple-ios` 原生编译的工业级 **Rust `SWC`** 与 **Rust `LightningCSS`** 引擎，所有多兆级 JS / ESM 模块与 CSS 样式均在 Objective-C 后台线程并发做真实 AST 语法树降级，网页主线程零阻塞、零手写正则误伤。
 
 ### 2. 全网通用 AVIF 图片自动兼容（云图床直转 WebP + 嵌入式 WebAssembly 软解码）
 iOS 系统直到 iOS 16.0 才在底层加入 `.avif` 图像解码器，导致大量使用 `.avif` 的现代博客与图床在 iOS 15 上全部裂图或变成 404 占位图。本插件内置双层解决方案：
 - **第一层（0ms 零开销云图床直转 WebP）**：自动识别 Cloudinary、阿里云 OSS、腾讯云 COS、七牛云、又拍云、Cloudflare Images、Imgix、Unsplash 等主流图床的 `.avif` 链接（覆盖 `<img src>`、`srcset`、`data-lazy-src`、`data-src`、Fancybox 灯箱、行内样式与外链 CSS `background-image`），在请求发出前直接改写为 iOS 15 原生硬件加速支持的 **WebP** 格式。
 - **第二层（嵌入式 `libavif` WebAssembly 软解码 + 原生 `NSURLSession` 跨域防盗链穿透）**：针对自建服务器上不支持动态转码的纯静态 `.avif` 文件，插件在只读段内置了 zlib 高压缩的 `avif_dec.wasm`（平时 0 内存占用，仅在遇到静态 `.avif` 时通过 `WKScriptMessageHandlerWithReply` 按需懒加载），自动拉取字节流（若遇无 CORS 头的跨域防盗链图床，自动回退至原生 Objective-C `NSURLSession` 带 `Referer` 抓取）并在隔离环境中软解码渲染到页面上。
 
-### 3. 全语法通用 CSS 降级编译器（原位无损重写外链 `<link>` 与 `<style>`）
-- **`@media` 范围比较语法与 `calc()` 编译**：将 Safari 16.4+ 才支持的 `@media (width >= 768px)`、`@media (width <= calc(48rem - .02px))` 精准编译为 `(min-width: ...)` / `(max-width: ...)`，彻底修复 GitHub 等大型站点的移动端响应式排版错乱（同时兼容 JS 层 `window.matchMedia`）。
-- **Tailwind CSS v4 现代色彩空间换算**：自动提取样式表内的 `--*` 自定义颜色变量，将 `color-mix(in oklab, ...)`、`oklch(...)`、`oklab(...)` 实时通过色彩空间矩阵换算为标准 `rgb()` / `rgba()`。
-- **原生 CSS Nesting 嵌套展平 & `@container` 容器查询降级**：自动将 `.card { &:hover {...} .title {...} }` 原生嵌套语法展平，并将 `@container` 与 `cqw`/`cqi` 单位平滑降级。
-- **新伪类防连坐保护 & 软键盘错位复位**：防止 `:popover-open`、`:user-invalid`、`:state()` 等新版伪类导致整条逗号选择器列表作废；将 `overflow: clip` 降级为 `hidden`；自动修复 iOS 15 收起软键盘后固定栏悬空点不到的经典 WebKit 缺陷。
+### 3. Rust `LightningCSS` 全语法 CSS 降级引擎 + `_WKUserStyleSheet` 突破严格 CSP
+- **`@media` 范围比较语法、`calc()` 与智能 `@container` 编译**：将 `@container [name] (360px <= width < 540px)` 与 `@media (width >= 768px)` 精准编译为 iOS 15 支持的 Level 3 `(min-width: ...)` / `(max-width: ...)`（自动消除 Safari 15 不支持的 `@media not (...)` 语法），同时兼容 JS 层 `window.matchMedia`。
+- **单标签页隔离的 `_WKUserStyleSheet` 特权样式注入**：针对开启了严苛 `CSP: style-src 'self'` 封杀 `<style>` 标签的现代应用（如 `api.hoody.com/auth/home`），自动调用 WebKit 底层 `forWKWebView: + includeMatchPatternStrings: + _WKUserStyleAuthorLevel` 接口从系统进程保序注入编译后的样式表，多标签页严格隔离不串样式。
+- **现代色彩空间与原生嵌套降级**：通过 `LightningCSS` + 动态自定义变量回退处理 `light-dark()`、`color-mix()`、`oklch()`/`oklab()`、原生 CSS Nesting 嵌套、`overflow: clip`、`dvh`/`cqw` 单位，并自动修复 iOS 15 软键盘收起后的视口错位缺陷。
 
 ### 4. 现代浏览器 DOM / Web API 补齐
 - **Constructable Stylesheets**：完整支持 `new CSSStyleSheet()`、`replaceSync()`、`replace()` 与 `document.adoptedStyleSheets` / `shadowRoot.adoptedStyleSheets`（同时自动接入上述 CSS 降级编译器）。

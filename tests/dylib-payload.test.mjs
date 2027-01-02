@@ -9,7 +9,7 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const genDir = path.join(__dirname, '../dylib/generated');
 const panelPath = path.join(__dirname, '../src/ui/panel-ui.js');
 
-test('Chrome dylib v2.5 payload embeds core-js-bundle in pageWorld, keeps isolatedWorld ultra-lightweight (<30 KB), and produces Safari 15.7 safe JS', () => {
+test('Chrome dylib v3.0 payload strips bloated core-js-bundle (<180 KB), preserves native Promise/JSON/Symbol, and keeps isolatedWorld <30 KB', () => {
   const headerPath = path.join(genDir, 'SafariRebornPayload.h');
   const pagePath = path.join(genDir, 'payload-page.js');
   const isoPath = path.join(genDir, 'payload-isolated.js');
@@ -23,17 +23,20 @@ test('Chrome dylib v2.5 payload embeds core-js-bundle in pageWorld, keeps isolat
   const header = fs.readFileSync(headerPath, 'utf8');
   const panelCode = fs.readFileSync(panelPath, 'utf8');
 
-  assert.ok(pageCode.startsWith('/*__SLF_PAGE_V25__*/'));
-  assert.ok(isoCode.startsWith('/*__SLF_ISO_V25__*/'));
+  assert.ok(pageCode.startsWith('/*__SLF_PAGE_V30__*/'));
+  assert.ok(isoCode.startsWith('/*__SLF_ISO_V30__*/'));
+  assert.doesNotMatch(pageCode, /core-js-pure|__core-js_shared__/);
 
-  // Verify Safari 17.6 UA spoofing toggle is absent
+  // Verify Safari 17.6 UA spoofing toggle remains absent and UI reflects v3.0 Rust SWC + LightningCSS engine
   assert.doesNotMatch(panelCode, /伪装 iOS 17\.6 Safari/);
+  assert.match(panelCode, /v3\.0/);
+  assert.match(panelCode, /SWC/);
   assert.match(panelCode, /slfForceJs/);
   assert.match(panelCode, /slfBlockSw/);
 
   const pageBytes = Buffer.byteLength(pageCode, 'utf8');
   const isoBytes = Buffer.byteLength(isoCode, 'utf8');
-  assert.ok(pageBytes > 350 * 1024, 'pageWorld embeds full core-js-bundle (>350 KB)');
+  assert.ok(pageBytes < 180 * 1024, `pageWorld is slimmed without core-js-bundle (${pageBytes} bytes < 180 KB)`);
   assert.ok(isoBytes < 30 * 1024, `isolatedWorld is lightweight AVIF-only worker (${isoBytes} bytes < 30 KB)`);
   assert.ok(header.includes(`kSafariRebornPagePayload_len = ${pageBytes}UL;`));
   assert.ok(header.includes(`kSafariRebornIsolatedPayload_len = ${isoBytes}UL;`));
@@ -42,7 +45,7 @@ test('Chrome dylib v2.5 payload embeds core-js-bundle in pageWorld, keeps isolat
   new Function(isoCode);
 });
 
-test('Chrome dylib v2.5 Native pageWorld C++ PageEval bridge: rescues strict-CSP Hub modules directly in pageWorld with shared window globals and preserves <link> under style-src self', async () => {
+test('Chrome dylib v3.0 Native __safariRebornCompiler bridge: compiles strict-CSP Hub ESM & _WKUserStyleSheet CSS off-main-thread without polluting native Promise/JSON', async () => {
   const pageCode = fs.readFileSync(path.join(genDir, 'payload-page.js'), 'utf8');
 
   const docListeners = new Map();
@@ -117,8 +120,7 @@ test('Chrome dylib v2.5 Native pageWorld C++ PageEval bridge: rescues strict-CSP
   class FakeHTMLElement extends FakeElement {}
   class FakeHTMLFormElement extends FakeHTMLElement {}
 
-  let pageEvalBridgeCalls = 0;
-  let cssFetchCalls = 0;
+  const compilerRequests = [];
 
   const pageCtx = vm.createContext({
     URL,
@@ -129,15 +131,13 @@ test('Chrome dylib v2.5 Native pageWorld C++ PageEval bridge: rescues strict-CSP
     Element: FakeElement,
     HTMLElement: FakeHTMLElement,
     HTMLFormElement: FakeHTMLFormElement,
-    // Simulate `shared.js` having already run natively in `pageWorld`!
     storedSession: () => ({ kind: 'token', uid: 'u1' }),
     CustomEvent: class CustomEvent {
       constructor(type, init) { this.type = type; this.detail = init && init.detail; }
     },
     fetch: async (url) => {
       if (String(url).endsWith('.css')) {
-        cssFetchCalls++;
-        return { ok: true, text: async () => '.card { color: light-dark(#000, #fff); }' };
+        return { ok: true, text: async () => '@container window (width>=360px) { .card { color: color-mix(in srgb, #fff 80%, #000); } }' };
       }
       return {
         ok: true,
@@ -147,17 +147,22 @@ test('Chrome dylib v2.5 Native pageWorld C++ PageEval bridge: rescues strict-CSP
     },
     webkit: {
       messageHandlers: {
-        // Simulates Objective-C `-[WKWebView evaluateJavaScript:inFrame:inContentWorld:pageWorld]` C++ evaluator!
-        __safariRebornPageEval: {
+        __safariRebornCompiler: {
           postMessage: async (req) => {
-            pageEvalBridgeCalls++;
-            if (req.kind === 'esm') {
-              const wrapped = `(window.__SLF_ESM_FN__=window.__SLF_ESM_FN__||{})[${JSON.stringify(req.key)}]=async function(__slf_import,__slf_exports,__slf_meta){\n${req.code}\n};true;`;
-              vm.runInContext(wrapped, pageCtx);
-            } else {
-              vm.runInContext(req.code, pageCtx);
+            compilerRequests.push(req);
+            if (req.cmd === 'resetPageStyles') {
+              return { ok: true };
             }
-            return true;
+            if (req.cmd === 'compileCss') {
+              return { ok: true, changed: true, injectedViaUserStyleSheet: true };
+            }
+            if (req.cmd === 'compileAndRegisterEsm') {
+              const lowered = 'const re=/bar/;class HubApp{} (()=>{globalThis.__HUB_DIRECT_MAIN_WORLD__=re.test("bar")&&globalThis.storedSession().uid==="u1";})();';
+              const wrapped = `(window.__SLF_ESM_FN__=window.__SLF_ESM_FN__||{})[${JSON.stringify(req.key)}]=async function(__slf_import,__slf_exports,__slf_meta){\n${lowered}\n};true;`;
+              vm.runInContext(wrapped, pageCtx);
+              return { ok: true };
+            }
+            return { ok: false };
           }
         }
       }
@@ -177,7 +182,11 @@ test('Chrome dylib v2.5 Native pageWorld C++ PageEval bridge: rescues strict-CSP
   pageCtx.top = pageCtx;
   pageCtx.globalThis = pageCtx;
 
-  // Block `AsyncFunction` & `Function` constructor inside `pageCtx` to simulate strict `'unsafe-eval'` CSP!
+  const origPromise = vm.runInContext('Promise', pageCtx);
+  const origJsonStringify = vm.runInContext('JSON.stringify', pageCtx);
+  const origSymbol = vm.runInContext('Symbol', pageCtx);
+
+  // Block `AsyncFunction` inside `pageCtx` to simulate strict `'unsafe-eval'` CSP!
   vm.runInContext(
     `
     const AsyncFnProto = Object.getPrototypeOf(async function(){});
@@ -193,15 +202,22 @@ test('Chrome dylib v2.5 Native pageWorld C++ PageEval bridge: rescues strict-CSP
 
   vm.runInContext(pageCode, pageCtx);
 
-  // Fire DOMContentLoaded
+  // Verify native Promise, JSON.stringify, and Symbol were NEVER wrapped or hijacked!
+  assert.equal(vm.runInContext('Promise', pageCtx), origPromise);
+  assert.equal(vm.runInContext('JSON.stringify', pageCtx), origJsonStringify);
+  assert.equal(vm.runInContext('Symbol', pageCtx), origSymbol);
+
   sharedDoc.readyState = 'interactive';
   for (const fn of docListeners.get('DOMContentLoaded') || []) fn();
 
-  await new Promise((r) => setTimeout(r, 20));
-  assert.equal(linkRemoved, false, 'Original <link> kept intact when style-src blocks inline <style>');
-  assert.equal(cssFetchCalls, 0, 'Skips heavy multi-MB CSS fetch & compile when style-src blocks inline <style>');
+  await new Promise((r) => setTimeout(r, 25));
 
-  // Simulate late module SyntaxError in pageWorld
+  assert.ok(compilerRequests.some((r) => r.cmd === 'resetPageStyles'), 'Resets stale per-tab _WKUserStyleSheet entries at page start');
+  assert.ok(compilerRequests.some((r) => r.cmd === 'compileCss' && r.cspBlocked === true), 'Compiles external CSS via native _WKUserStyleSheet under style-src self');
+  assert.equal(mockLink.disabled, true, 'Original <link> disabled after Author-level _WKUserStyleSheet injection');
+  assert.equal(linkRemoved, false, '<link> kept in DOM for Vite __vitePreload deduplication');
+
+  // Simulate module SyntaxError in pageWorld
   for (const fn of pageErrorListeners) {
     fn({
       message: 'SyntaxError: Invalid regular expression: invalid group specifier name',
@@ -212,15 +228,7 @@ test('Chrome dylib v2.5 Native pageWorld C++ PageEval bridge: rescues strict-CSP
 
   await new Promise((r) => setTimeout(r, 35));
 
-  assert.equal(pageEvalBridgeCalls, 1, 'Delegated module compilation to Objective-C native pageWorld evaluator');
-  assert.equal(
-    vm.runInContext('globalThis.__HUB_DIRECT_MAIN_WORLD__', pageCtx),
-    true,
-    'Transpiled Hub module executed directly in pageWorld with direct access to native window.storedSession()'
-  );
-  assert.equal(
-    vm.runInContext('window.__SAFARI_LEGACY_FIX_REPORT__.errors.length', pageCtx),
-    0,
-    'SyntaxError automatically cleared after successful native pageWorld rescue'
-  );
+  assert.ok(compilerRequests.some((r) => r.cmd === 'compileAndRegisterEsm'), 'Delegated ESM AST compilation to native Rust SWC bridge');
+  assert.equal(vm.runInContext('globalThis.__HUB_DIRECT_MAIN_WORLD__', pageCtx), true);
+  assert.equal(vm.runInContext('window.__SAFARI_LEGACY_FIX_REPORT__.errors.length', pageCtx), 0);
 });

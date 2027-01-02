@@ -1,7 +1,7 @@
 {
   "name": "safari-reborn-chrome-dylib",
-  "version": "2.5.1",
-  "description": "SafariReborn.dylib — Universal WebKit Modernization Tweak for Chrome iOS on iOS 15 (TrollStore + TrollFools)",
+  "version": "3.0.0",
+  "description": "SafariReborn.dylib — Native Rust (SWC + LightningCSS) & WebKit Modernization Tweak for Chrome iOS on iOS 15 (TrollStore + TrollFools)",
   "private": true,
   "scripts": {
     "build": "node scripts/build-dylib-payload.mjs",
@@ -9,7 +9,6 @@
     "test": "node --test tests/*.test.mjs"
   },
   "devDependencies": {
-    "@jsquash/avif": "^2.1.2",
-    "core-js-bundle": "^3.52.0"
+    "@jsquash/avif": "^2.1.2"
   }
 }

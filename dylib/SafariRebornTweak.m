@@ -1,15 +1,18 @@
 /**
- * SafariReborn.dylib v2.5 — Universal TrollFools Tweak for Chrome iOS (com.google.chrome.ios & WKWebView browsers on iOS 15)
+ * SafariReborn.dylib v3.0 — Native Rust (SWC + LightningCSS) & WebKit SPI Tweak for Chrome iOS (iOS 15)
  *
- * Pure Objective-C Runtime Swizzling (Zero CydiaSubstrate / ElleKit dependency — 100% stock non-jailbroken TrollStore + TrollFools ready!)
+ * Pure Objective-C Runtime Swizzling + Statically Linked ARM64 Rust Compiler (Zero CydiaSubstrate / ElleKit dependency)
  *
- * Architecture highlights (v2.5):
- * 1. Native `pageWorld` C++ Script Evaluator (`__safariRebornPageEval` via `-[WKWebView evaluateJavaScript:inFrame:inContentWorld:pageWorld]`):
- *    Executes transpiled ES Modules (`importmap`, `class static {}`, lookbehind regexes, `/v` regexes) and classic scripts
- *    DIRECTLY inside `WKContentWorld.pageWorld` via WebKit C++ `JSExecState::profiledEvaluate` — 100% bypassing `script-src` and
- *    `'unsafe-eval'` CSP without any split-window isolated-world side effects!
- * 2. Lightweight `SafariRebornIsolated` world (12 KB) dedicated solely to on-demand zlib-compressed `libavif` WebAssembly decoding
- *    and CORS-bypassing `NSURLSession` image byte fetching (`__safariRebornAvif`).
+ * Architecture highlights (v3.0):
+ * 1. Embedded Native ARM64 Rust AST Compiler (`__safariRebornCompiler` -> `slf_compile_js` / `slf_compile_css`):
+ *    Offloads multi-MB ES2022–2025 JS/ESM AST lowering (SWC) and modern CSS lowering (LightningCSS) onto concurrent
+ *    GCD background threads with a 64 MB `NSCache`, keeping the WebView main thread 100% responsive.
+ * 2. Per-Tab Author-Level `_WKUserStyleSheet` CSP Bypass (`forWKWebView:` + `includeMatchPatternStrings:` + `level:1`):
+ *    Injects compiled external stylesheets natively from UIProcess on strict `CSP: style-src 'self'` sites (e.g. Hoody Hub)
+ *    without leaking styles across Chrome's shared-controller tabs.
+ * 3. Native `pageWorld` C++ Script Evaluator (`-[WKWebView evaluateJavaScript:inFrame:inContentWorld:pageWorld]`):
+ *    Registers compiled ESM module factories and classic scripts directly in `pageWorld`, bypassing `script-src` & `'unsafe-eval'`.
+ * 4. Lightweight `SafariRebornIsolated` world dedicated solely to lazy zlib-compressed `libavif` WASM image decoding.
  */
 
 #import <Foundation/Foundation.h>
@@ -17,15 +20,63 @@
 #import <WebKit/WebKit.h>
 #import <objc/runtime.h>
 #import <os/log.h>
+#include <stdint.h>
 #include <zlib.h>
 
+#include "SafariRebornCompilerFFI.h"
 #include "generated/SafariRebornPayload.h"
 
+@interface NSObject (SLFWKPrivateSPI)
+- (instancetype)initWithSource:(NSString *)source
+                  forWKWebView:(nullable WKWebView *)webView
+              forMainFrameOnly:(BOOL)forMainFrameOnly
+    includeMatchPatternStrings:(nullable NSArray<NSString *> *)includeMatchPatternStrings
+    excludeMatchPatternStrings:(nullable NSArray<NSString *> *)excludeMatchPatternStrings
+                       baseURL:(nullable NSURL *)baseURL
+                         level:(NSInteger)level
+                  contentWorld:(nullable WKContentWorld *)contentWorld;
+- (void)_addUserStyleSheet:(id)userStyleSheet;
+- (void)_removeUserStyleSheet:(id)userStyleSheet;
+@end
+
+static const NSInteger kSLFUserStyleAuthorLevel = 1;
 static const void *kSLFBridgesInstalledKey = &kSLFBridgesInstalledKey;
+static const void *kSLFWebViewUserStylesKey = &kSLFWebViewUserStylesKey;
+
 static NSString *const kSLFAvifHandlerName = @"__safariRebornAvif";
 static NSString *const kSLFPageEvalHandlerName = @"__safariRebornPageEval";
-static NSString *const kSLFPageMarkerPrefix = @"/*__SLF_PAGE_V25__*/";
-static NSString *const kSLFIsoMarkerPrefix = @"/*__SLF_ISO_V25__*/";
+static NSString *const kSLFCompilerHandlerName = @"__safariRebornCompiler";
+static NSString *const kSLFPageMarkerPrefix = @"/*__SLF_PAGE_V30__*/";
+static NSString *const kSLFIsoMarkerPrefix = @"/*__SLF_ISO_V30__*/";
+
+static uint64_t SLFFnv1a64(const void *bytes, size_t len) {
+  const uint8_t *p = (const uint8_t *)bytes;
+  uint64_t h = 14695981039346656037ULL;
+  for (size_t i = 0; i < len; i++) {
+    h ^= (uint64_t)p[i];
+    h *= 1099511628211ULL;
+  }
+  return h;
+}
+
+static NSCache<NSString *, id> *SLFCompilerCache(void) {
+  static NSCache<NSString *, id> *sCache = nil;
+  static dispatch_once_t onceToken;
+  dispatch_once(&onceToken, ^{
+    sCache = [[NSCache alloc] init];
+    sCache.countLimit = 384;
+    sCache.totalCostLimit = 64 * 1024 * 1024;
+  });
+  return sCache;
+}
+
+static NSString *SLFJsonQuoteString(NSString *raw) {
+  NSData *arrData = [NSJSONSerialization dataWithJSONObject:@[ raw ?: @"" ] options:0 error:nil];
+  NSString *arrJson = arrData ? [[NSString alloc] initWithData:arrData encoding:NSUTF8StringEncoding] : @"[\"\"]";
+  return (arrJson.length >= 2)
+             ? [arrJson substringWithRange:NSMakeRange(1, arrJson.length - 2)]
+             : @"\"\"";
+}
 
 static WKContentWorld *SLFIsolatedContentWorld(void) API_AVAILABLE(ios(14.0)) {
   static WKContentWorld *sWorld = nil;
@@ -116,7 +167,358 @@ static WKUserScript *SLFSharedIsolatedUserScript(void) {
   return sIsoScript;
 }
 
-#pragma mark - Native pageWorld C++ Script Evaluator (Bypasses 'unsafe-eval' & script-src CSP in Main World!)
+#pragma mark - Per-Tab _WKUserStyleSheet Manager (Strict CSP style-src 'self' Bypass)
+
+static NSMutableDictionary<NSString *, NSMutableDictionary<NSString *, id> *> *
+SLFStyleRegistryForWebView(WKWebView *wv) {
+  if (!wv) return nil;
+  NSMutableDictionary *reg = objc_getAssociatedObject(wv, kSLFWebViewUserStylesKey);
+  if (!reg) {
+    reg = [NSMutableDictionary dictionary];
+    objc_setAssociatedObject(wv, kSLFWebViewUserStylesKey, reg, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+  }
+  return reg;
+}
+
+static void SLFClearWebViewUserStyleSheets(WKWebView *wv, NSString *_Nullable keepOriginOnly) {
+  if (!wv) return;
+  WKUserContentController *ucc = wv.configuration.userContentController;
+  NSMutableDictionary<NSString *, NSMutableDictionary<NSString *, id> *> *reg =
+      objc_getAssociatedObject(wv, kSLFWebViewUserStylesKey);
+  if (!reg.count) return;
+
+  BOOL canRemove = [ucc respondsToSelector:@selector(_removeUserStyleSheet:)];
+  NSArray<NSString *> *origins = [reg.allKeys copy];
+  for (NSString *orig in origins) {
+    if (keepOriginOnly.length > 0 && [orig isEqualToString:keepOriginOnly]) {
+      continue;
+    }
+    NSDictionary<NSString *, id> *sheetsByUrl = reg[orig];
+    if (canRemove) {
+      for (id sheet in sheetsByUrl.allValues) {
+        @try {
+          [ucc _removeUserStyleSheet:sheet];
+        } @catch (NSException *ex) {
+        }
+      }
+    }
+    [reg removeObjectForKey:orig];
+  }
+}
+
+static BOOL SLFInjectPerTabAuthorStyleSheet(WKWebView *wv,
+                                            NSString *cssSource,
+                                            NSString *stylesheetUrl,
+                                            NSString *pageOrigin) {
+  if (!wv || !cssSource.length) return NO;
+  if (!([pageOrigin hasPrefix:@"https://"] || [pageOrigin hasPrefix:@"http://"])) {
+    return NO;
+  }
+
+  WKUserContentController *ucc = wv.configuration.userContentController;
+  Class sheetCls = NSClassFromString(@"_WKUserStyleSheet");
+  SEL initSel = @selector(initWithSource:
+                            forWKWebView:
+                        forMainFrameOnly:
+              includeMatchPatternStrings:
+              excludeMatchPatternStrings:
+                                 baseURL:
+                                   level:
+                            contentWorld:);
+  if (!ucc || !sheetCls || ![sheetCls instancesRespondToSelector:initSel] ||
+      ![ucc respondsToSelector:@selector(_addUserStyleSheet:)]) {
+    return NO;
+  }
+
+  // Evict any stale origins previously visited in THIS specific WKWebView tab
+  SLFClearWebViewUserStyleSheets(wv, pageOrigin);
+
+  NSMutableDictionary<NSString *, NSMutableDictionary<NSString *, id> *> *reg = SLFStyleRegistryForWebView(wv);
+  NSMutableDictionary<NSString *, id> *originMap = reg[pageOrigin];
+  if (!originMap) {
+    originMap = [NSMutableDictionary dictionary];
+    reg[pageOrigin] = originMap;
+  }
+
+  NSString *sheetKey = stylesheetUrl.length > 0 ? stylesheetUrl : [NSString stringWithFormat:@"inline:%lu", (unsigned long)cssSource.hash];
+  id existing = originMap[sheetKey];
+  if (existing && [ucc respondsToSelector:@selector(_removeUserStyleSheet:)]) {
+    @try {
+      [ucc _removeUserStyleSheet:existing];
+    } @catch (NSException *ex) {
+    }
+    [originMap removeObjectForKey:sheetKey];
+  }
+
+  NSString *matchPattern = [NSString stringWithFormat:@"%@/*", pageOrigin];
+  NSURL *baseUrl = stylesheetUrl.length > 0 ? [NSURL URLWithString:stylesheetUrl] : nil;
+
+  @try {
+    id sheet = [[sheetCls alloc] initWithSource:cssSource
+                                   forWKWebView:wv
+                               forMainFrameOnly:NO
+                     includeMatchPatternStrings:@[ matchPattern ]
+                     excludeMatchPatternStrings:@[]
+                                        baseURL:baseUrl
+                                          level:kSLFUserStyleAuthorLevel
+                                   contentWorld:nil];
+    if (!sheet) return NO;
+    [ucc _addUserStyleSheet:sheet];
+    originMap[sheetKey] = sheet;
+    return YES;
+  } @catch (NSException *ex) {
+    return NO;
+  }
+}
+
+#pragma mark - Native Rust (SWC + LightningCSS) Background Compiler Bridge (`__safariRebornCompiler`)
+
+API_AVAILABLE(ios(14.0))
+@interface SLFCompilerBridgeHandler : NSObject <WKScriptMessageHandlerWithReply>
++ (instancetype)sharedHandler;
+@end
+
+@implementation SLFCompilerBridgeHandler
+
++ (instancetype)sharedHandler {
+  static SLFCompilerBridgeHandler *sHandler = nil;
+  static dispatch_once_t onceToken;
+  dispatch_once(&onceToken, ^{
+    sHandler = [[SLFCompilerBridgeHandler alloc] init];
+  });
+  return sHandler;
+}
+
+- (void)userContentController:(WKUserContentController *)userContentController
+      didReceiveScriptMessage:(WKScriptMessage *)message
+                 replyHandler:(void (^)(id _Nullable, NSString *_Nullable))replyHandler {
+  WKWebView *wv = message.webView;
+  if (!wv || ![message.body isKindOfClass:[NSDictionary class]]) {
+    replyHandler(@{@"ok" : @NO, @"error" : @"Invalid compiler message"}, nil);
+    return;
+  }
+
+  NSDictionary *req = (NSDictionary *)message.body;
+  NSString *cmd = [req[@"cmd"] isKindOfClass:[NSString class]] ? req[@"cmd"] : @"";
+
+  if ([cmd isEqualToString:@"resetPageStyles"]) {
+    SLFClearWebViewUserStyleSheets(wv, nil);
+    replyHandler(@{@"ok" : @YES}, nil);
+    return;
+  }
+
+  if ([cmd isEqualToString:@"compileAndRegisterEsm"]) {
+    NSString *key = [req[@"key"] isKindOfClass:[NSString class]] ? req[@"key"] : @"";
+    NSString *code = [req[@"code"] isKindOfClass:[NSString class]] ? req[@"code"] : @"";
+    if (!key.length || !code.length) {
+      replyHandler(@{@"ok" : @NO, @"error" : @"Empty ESM key or source"}, nil);
+      return;
+    }
+
+    WKFrameInfo *frameInfo = message.frameInfo;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+      NSData *utf8 = [code dataUsingEncoding:NSUTF8StringEncoding];
+      uint64_t h = SLFFnv1a64(utf8.bytes, utf8.length);
+      NSString *cacheKey = [NSString stringWithFormat:@"esm:%@:%llu:%lu", key, (unsigned long long)h, (unsigned long)utf8.length];
+
+      NSString *wrappedFactory = [SLFCompilerCache() objectForKey:cacheKey];
+      NSString *compileErr = nil;
+
+      if (!wrappedFactory) {
+        NSData *urlUtf8 = [key dataUsingEncoding:NSUTF8StringEncoding];
+        SLFCompileResult res = slf_compile_js(
+            (const char *)utf8.bytes,
+            utf8.length,
+            (const char *)urlUtf8.bytes,
+            urlUtf8.length,
+            true);
+        if (res.ok && res.data) {
+          NSString *compiledBody = [[NSString alloc] initWithBytes:res.data
+                                                            length:res.len
+                                                          encoding:NSUTF8StringEncoding];
+          NSString *escapedKey = SLFJsonQuoteString(key);
+          wrappedFactory = [NSString stringWithFormat:
+                                         @"(window.__SLF_ESM_FN__=window.__SLF_ESM_FN__||{})[%@]=async function(__slf_import,__slf_exports,__slf_meta){\n%@\n//# sourceURL=%@\n};\ntrue;",
+                                         escapedKey, compiledBody ?: @"", key];
+          [SLFCompilerCache() setObject:wrappedFactory
+                                 forKey:cacheKey
+                                   cost:(NSUInteger)wrappedFactory.length];
+        } else {
+          compileErr = res.error ? [NSString stringWithUTF8String:res.error] : @"SWC ESM compile failed";
+        }
+        slf_free_result(res);
+      }
+
+      dispatch_async(dispatch_get_main_queue(), ^{
+        if (!wrappedFactory) {
+          replyHandler(@{@"ok" : @NO, @"error" : compileErr ?: @"SWC ESM compile failed"}, nil);
+          return;
+        }
+        [wv evaluateJavaScript:wrappedFactory
+                       inFrame:frameInfo
+                inContentWorld:[WKContentWorld pageWorld]
+             completionHandler:^(id _Nullable result, NSError *_Nullable error) {
+               if (error) {
+                 NSString *errMsg = error.userInfo[@"WKJavaScriptExceptionMessage"]
+                                        ?: error.localizedDescription
+                                        ?: @"PageEval ESM factory exception";
+                 replyHandler(@{@"ok" : @NO, @"error" : errMsg}, nil);
+               } else {
+                 replyHandler(@{@"ok" : @YES}, nil);
+               }
+             }];
+      });
+    });
+    return;
+  }
+
+  if ([cmd isEqualToString:@"compileAndEvalClassic"]) {
+    NSString *key = [req[@"key"] isKindOfClass:[NSString class]] ? req[@"key"] : @"";
+    NSString *code = [req[@"code"] isKindOfClass:[NSString class]] ? req[@"code"] : @"";
+    if (!code.length) {
+      replyHandler(@{@"ok" : @YES, @"changed" : @NO}, nil);
+      return;
+    }
+
+    WKFrameInfo *frameInfo = message.frameInfo;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+      NSData *utf8 = [code dataUsingEncoding:NSUTF8StringEncoding];
+      uint64_t h = SLFFnv1a64(utf8.bytes, utf8.length);
+      NSString *cacheKey = [NSString stringWithFormat:@"cls:%@:%llu:%lu", key, (unsigned long long)h, (unsigned long)utf8.length];
+
+      NSDictionary *cached = [SLFCompilerCache() objectForKey:cacheKey];
+      NSString *compileErr = nil;
+
+      if (!cached) {
+        NSData *urlUtf8 = [key dataUsingEncoding:NSUTF8StringEncoding];
+        SLFCompileResult res = slf_compile_js(
+            (const char *)utf8.bytes,
+            utf8.length,
+            (const char *)urlUtf8.bytes,
+            urlUtf8.length,
+            false);
+        if (res.ok) {
+          if (res.changed && res.data) {
+            NSString *compiled = [[NSString alloc] initWithBytes:res.data
+                                                          length:res.len
+                                                        encoding:NSUTF8StringEncoding];
+            NSString *withSourceUrl = [NSString stringWithFormat:@"%@\n//# sourceURL=%@", compiled ?: @"", key];
+            cached = @{@"changed" : @YES, @"code" : withSourceUrl};
+            [SLFCompilerCache() setObject:cached forKey:cacheKey cost:(NSUInteger)withSourceUrl.length];
+          } else {
+            cached = @{@"changed" : @NO};
+            [SLFCompilerCache() setObject:cached forKey:cacheKey cost:64];
+          }
+        } else {
+          compileErr = res.error ? [NSString stringWithUTF8String:res.error] : @"SWC classic compile failed";
+        }
+        slf_free_result(res);
+      }
+
+      dispatch_async(dispatch_get_main_queue(), ^{
+        if (!cached) {
+          replyHandler(@{@"ok" : @NO, @"error" : compileErr ?: @"SWC classic compile failed"}, nil);
+          return;
+        }
+        if (![cached[@"changed"] boolValue]) {
+          replyHandler(@{@"ok" : @YES, @"changed" : @NO}, nil);
+          return;
+        }
+        [wv evaluateJavaScript:cached[@"code"]
+                       inFrame:frameInfo
+                inContentWorld:[WKContentWorld pageWorld]
+             completionHandler:^(id _Nullable result, NSError *_Nullable error) {
+               if (error) {
+                 NSString *errMsg = error.userInfo[@"WKJavaScriptExceptionMessage"]
+                                        ?: error.localizedDescription
+                                        ?: @"Classic PageEval exception";
+                 replyHandler(@{@"ok" : @NO, @"error" : errMsg}, nil);
+               } else {
+                 replyHandler(@{@"ok" : @YES, @"changed" : @YES}, nil);
+               }
+             }];
+      });
+    });
+    return;
+  }
+
+  if ([cmd isEqualToString:@"compileCss"]) {
+    NSString *urlStr = [req[@"url"] isKindOfClass:[NSString class]] ? req[@"url"] : @"";
+    NSString *code = [req[@"code"] isKindOfClass:[NSString class]] ? req[@"code"] : @"";
+    BOOL cspBlocked = [req[@"cspBlocked"] respondsToSelector:@selector(boolValue)] && [req[@"cspBlocked"] boolValue];
+    NSString *origin = [req[@"origin"] isKindOfClass:[NSString class]] ? req[@"origin"] : @"";
+
+    if (!code.length) {
+      replyHandler(@{@"ok" : @YES, @"changed" : @NO}, nil);
+      return;
+    }
+
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+      NSData *utf8 = [code dataUsingEncoding:NSUTF8StringEncoding];
+      uint64_t h = SLFFnv1a64(utf8.bytes, utf8.length);
+      NSString *cacheKey = [NSString stringWithFormat:@"css:%@:%llu:%lu", urlStr, (unsigned long long)h, (unsigned long)utf8.length];
+
+      NSDictionary *cached = [SLFCompilerCache() objectForKey:cacheKey];
+      NSString *compileErr = nil;
+
+      if (!cached) {
+        NSData *urlUtf8 = [urlStr dataUsingEncoding:NSUTF8StringEncoding];
+        SLFCompileResult res = slf_compile_css(
+            (const char *)utf8.bytes,
+            utf8.length,
+            (const char *)urlUtf8.bytes,
+            urlUtf8.length);
+        if (res.ok && res.data) {
+          NSString *compiledCss = [[NSString alloc] initWithBytes:res.data
+                                                           length:res.len
+                                                         encoding:NSUTF8StringEncoding]
+                                      ?: code;
+          cached = @{@"changed" : @(res.changed), @"css" : compiledCss};
+          [SLFCompilerCache() setObject:cached forKey:cacheKey cost:(NSUInteger)compiledCss.length];
+        } else {
+          compileErr = res.error ? [NSString stringWithUTF8String:res.error] : @"LightningCSS compile failed";
+        }
+        slf_free_result(res);
+      }
+
+      dispatch_async(dispatch_get_main_queue(), ^{
+        if (!cached) {
+          replyHandler(@{@"ok" : @NO, @"error" : compileErr ?: @"LightningCSS compile failed"}, nil);
+          return;
+        }
+        BOOL changed = [cached[@"changed"] boolValue];
+        NSString *compiledCss = cached[@"css"];
+
+        if (cspBlocked) {
+          BOOL injected = SLFInjectPerTabAuthorStyleSheet(wv, compiledCss, urlStr, origin);
+          replyHandler(@{
+            @"ok" : @YES,
+            @"changed" : @(changed),
+            @"injectedViaUserStyleSheet" : @(injected)
+          }, nil);
+          return;
+        }
+
+        if (!changed) {
+          replyHandler(@{@"ok" : @YES, @"changed" : @NO}, nil);
+          return;
+        }
+        replyHandler(@{
+          @"ok" : @YES,
+          @"changed" : @YES,
+          @"css" : compiledCss
+        }, nil);
+      });
+    });
+    return;
+  }
+
+  replyHandler(@{@"ok" : @NO, @"error" : @"Unknown compiler command"}, nil);
+}
+
+@end
+
+#pragma mark - Legacy Direct pageWorld C++ Script Evaluator (`__safariRebornPageEval`)
 
 API_AVAILABLE(ios(14.0))
 @interface SLFPageEvalBridgeHandler : NSObject <WKScriptMessageHandlerWithReply>
@@ -154,12 +556,7 @@ API_AVAILABLE(ios(14.0))
 
   NSString *jsToEvaluate = code;
   if ([kind isEqualToString:@"esm"] && [key isKindOfClass:[NSString class]]) {
-    NSData *keyData = [NSJSONSerialization dataWithJSONObject:@[ key ] options:0 error:nil];
-    NSString *keyArrJson = keyData ? [[NSString alloc] initWithData:keyData encoding:NSUTF8StringEncoding] : @"[\"\"]";
-    // Extract `"escapedKey"` from `["escapedKey"]`
-    NSString *escapedKeyLiteral = (keyArrJson.length >= 2)
-                                      ? [keyArrJson substringWithRange:NSMakeRange(1, keyArrJson.length - 2)]
-                                      : @"\"\"";
+    NSString *escapedKeyLiteral = SLFJsonQuoteString(key);
     jsToEvaluate = [NSString stringWithFormat:
                                  @"(window.__SLF_ESM_FN__=window.__SLF_ESM_FN__||{})[%@]=async function(__slf_import,__slf_exports,__slf_meta){\n%@\n};\ntrue;",
                                  escapedKeyLiteral, code];
@@ -309,6 +706,12 @@ static void SLFEnsureScriptsInstalledOnController(WKUserContentController *contr
       if (![bridgesAdded boolValue]) {
         objc_setAssociatedObject(controller, kSLFBridgesInstalledKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 
+        [controller removeScriptMessageHandlerForName:kSLFCompilerHandlerName
+                                         contentWorld:[WKContentWorld pageWorld]];
+        [controller addScriptMessageHandlerWithReply:[SLFCompilerBridgeHandler sharedHandler]
+                                        contentWorld:[WKContentWorld pageWorld]
+                                                name:kSLFCompilerHandlerName];
+
         [controller removeScriptMessageHandlerForName:kSLFPageEvalHandlerName
                                          contentWorld:[WKContentWorld pageWorld]];
         [controller addScriptMessageHandlerWithReply:[SLFPageEvalBridgeHandler sharedHandler]
@@ -396,7 +799,7 @@ __attribute__((constructor))
 static void SafariRebornDylibInit(void) {
   @autoreleasepool {
     NSString *bundleId = [[NSBundle mainBundle] bundleIdentifier] ?: @"unknown";
-    os_log_info(OS_LOG_DEFAULT, "[SafariReborn.dylib v2.5] Injected into %{public}@ (iOS %{public}@)",
+    os_log_info(OS_LOG_DEFAULT, "[SafariReborn.dylib v3.0] Injected into %{public}@ (iOS %{public}@)",
                 bundleId, [[UIDevice currentDevice] systemVersion]);
 
     Class uccClass = [WKUserContentController class];

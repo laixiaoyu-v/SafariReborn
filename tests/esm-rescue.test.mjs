@@ -346,4 +346,106 @@ test('ES2024/2025 syntax transpiler: downgrades RegExp /v flag, inline (?i:...) 
   assert.deepEqual(exportsObj.out, { pkgName: 'app-v2', okV: true, okMod: true });
 });
 
+test('Rolldown/Vite ESM namespace spec compliance & native __safariRebornCompiler delegation: omits __esModule, provides import.meta.resolve, and offloads compilation off main thread', async () => {
+  const compilerCalls = [];
+  const docListeners = new Map();
+  const moduleScripts = [
+    {
+      src: 'https://api.hoody.com/auth/hub/assets/index.js',
+      getAttribute: (k) => (k === 'src' ? 'https://api.hoody.com/auth/hub/assets/index.js' : null)
+    }
+  ];
+
+  const fakeDoc = {
+    readyState: 'complete',
+    documentElement: { nodeType: 1, tagName: 'HTML' },
+    querySelector(sel) {
+      if (sel === 'script[type="module"]') return moduleScripts[0];
+      return null;
+    },
+    querySelectorAll(sel) {
+      if (sel === 'script[type="module"]') return moduleScripts;
+      return [];
+    },
+    addEventListener(type, fn) {
+      if (!docListeners.has(type)) docListeners.set(type, []);
+      docListeners.get(type).push(fn);
+    },
+    dispatchEvent() {}
+  };
+
+  const ctx = vm.createContext({
+    URL,
+    Error,
+    Object,
+    Symbol,
+    Promise,
+    setTimeout,
+    clearTimeout,
+    location: { href: 'https://api.hoody.com/auth/home', origin: 'https://api.hoody.com' },
+    fetch: async (url) => {
+      if (String(url).endsWith('/dep.js')) {
+        return { ok: true, text: async () => 'export const answer = 42;' };
+      }
+      return {
+        ok: true,
+        text: async () => 'import * as depNs from "./dep.js"; globalThis.__DEP_NS__ = depNs;'
+      };
+    },
+    webkit: {
+      messageHandlers: {
+        __safariRebornCompiler: {
+          postMessage: async (req) => {
+            compilerCalls.push(req);
+            if (req.cmd === 'compileAndRegisterEsm') {
+              // Simulate native Rust SWC + Objective-C pageWorld factory registration
+              let body;
+              if (req.key.endsWith('/dep.js')) {
+                body = 'Object.defineProperties(__slf_exports,{answer:{enumerable:true,get:()=>answer}});const answer=42;';
+              } else {
+                body = `
+                  const depNs = await __slf_import("./dep.js");
+                  const resolvedChunk = __slf_meta.resolve("./lazy-chunk.js");
+                  globalThis.__HOODY_NS_CHECK__ = {
+                    hasEsModuleFlag: "__esModule" in depNs,
+                    tag: depNs[Symbol.toStringTag],
+                    answer: depNs.answer,
+                    resolvedChunk
+                  };
+                `;
+              }
+              vm.runInContext(
+                `(window.__SLF_ESM_FN__=window.__SLF_ESM_FN__||{})[${JSON.stringify(req.key)}]=async function(__slf_import,__slf_exports,__slf_meta){${body}};`,
+                ctx
+              );
+              return { ok: true };
+            }
+            return { ok: false };
+          }
+        }
+      }
+    },
+    addEventListener() {},
+    document: fakeDoc
+  });
+  ctx.window = ctx;
+  ctx.globalThis = ctx;
+
+  vm.runInContext(rescueSource, ctx);
+  const report = { applied: [], errors: [] };
+  ctx.__SafariRebornEsmRescue__.bootEsmRescueIfNeeded(ctx, report, { forceTranspile: true });
+
+  await new Promise((r) => setTimeout(r, 40));
+
+  assert.equal(compilerCalls.length, 2, 'Both index.js and dep.js were compiled via native __safariRebornCompiler bridge');
+  assert.equal(compilerCalls[0].cmd, 'compileAndRegisterEsm');
+  const check = ctx.__HOODY_NS_CHECK__;
+  assert.ok(check, 'Module executed via registered native ESM factory');
+  assert.equal(check.hasEsModuleFlag, false, 'Real ES module namespace must NOT define __esModule: true');
+  assert.equal(check.tag, 'Module');
+  assert.equal(check.answer, 42);
+  assert.equal(check.resolvedChunk, 'https://api.hoody.com/auth/hub/assets/lazy-chunk.js');
+});
+
+
 

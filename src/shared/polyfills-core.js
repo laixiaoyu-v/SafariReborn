@@ -620,6 +620,134 @@
       defineMethod(g, 'BroadcastChannel', BC);
       applied.push('BroadcastChannel');
     }
+
+    // 15. ES2024 Array.fromAsync (missing on iOS 15.7; added in Safari 16.4)
+    if (defineMethod(Arr, 'fromAsync', async function fromAsync(asyncItems, mapfn, thisArg) {
+      if (asyncItems == null) throw new g.TypeError('Array.fromAsync requires an iterable or array-like object');
+      if (mapfn !== undefined && typeof mapfn !== 'function') {
+        throw new g.TypeError('Array.fromAsync mapper must be a function');
+      }
+      var result = [];
+      var i = 0;
+      var asyncIter = asyncItems[g.Symbol && g.Symbol.asyncIterator];
+      var syncIter = asyncItems[g.Symbol && g.Symbol.iterator];
+      if (typeof asyncIter === 'function') {
+        for await (var item of asyncItems) {
+          var awaitedVal = mapfn ? await mapfn.call(thisArg, item, i) : item;
+          result.push(awaitedVal);
+          i++;
+        }
+      } else if (typeof syncIter === 'function') {
+        for (var sItem of asyncItems) {
+          var resolvedItem = await sItem;
+          var mappedVal = mapfn ? await mapfn.call(thisArg, resolvedItem, i) : resolvedItem;
+          result.push(mappedVal);
+          i++;
+        }
+      } else {
+        var len = Obj(asyncItems).length >>> 0;
+        while (i < len) {
+          var elem = await asyncItems[i];
+          result.push(mapfn ? await mapfn.call(thisArg, elem, i) : elem);
+          i++;
+        }
+      }
+      return result;
+    })) {
+      applied.push('Array.fromAsync');
+    }
+
+    // 16. ES2024 String.prototype.isWellFormed & toWellFormed (missing on iOS 15.7; added in Safari 16.4)
+    if (defineMethod(Str.prototype, 'isWellFormed', function isWellFormed() {
+      var s = Str(this);
+      for (var i = 0; i < s.length; i++) {
+        var code = s.charCodeAt(i);
+        if (code >= 0xd800 && code <= 0xdbff) {
+          var next = i + 1 < s.length ? s.charCodeAt(i + 1) : 0;
+          if (next < 0xdc00 || next > 0xdfff) return false;
+          i++;
+        } else if (code >= 0xdc00 && code <= 0xdfff) {
+          return false;
+        }
+      }
+      return true;
+    })) {
+      applied.push('String.prototype.isWellFormed');
+    }
+
+    if (defineMethod(Str.prototype, 'toWellFormed', function toWellFormed() {
+      var s = Str(this);
+      var out = '';
+      for (var i = 0; i < s.length; i++) {
+        var code = s.charCodeAt(i);
+        if (code >= 0xd800 && code <= 0xdbff) {
+          var next = i + 1 < s.length ? s.charCodeAt(i + 1) : 0;
+          if (next >= 0xdc00 && next <= 0xdfff) {
+            out += s[i] + s[i + 1];
+            i++;
+          } else {
+            out += '\ufffd';
+          }
+        } else if (code >= 0xdc00 && code <= 0xdfff) {
+          out += '\ufffd';
+        } else {
+          out += s[i];
+        }
+      }
+      return out;
+    })) {
+      applied.push('String.prototype.toWellFormed');
+    }
+
+    // 17. Intl.Segmenter fallback (missing in iOS 15.0-15.3; native in 15.4+)
+    if (g.Intl && typeof g.Intl.Segmenter !== 'function') {
+      var FallbackSegmenter = function Segmenter(locales, options) {
+        this._locales = locales;
+        this._granularity = (options && options.granularity) || 'grapheme';
+      };
+      FallbackSegmenter.prototype.resolvedOptions = function () {
+        return { locale: Str(this._locales || 'en'), granularity: this._granularity };
+      };
+      FallbackSegmenter.prototype.segment = function (input) {
+        var str = Str(input == null ? '' : input);
+        var gran = this._granularity;
+        var list = [];
+        if (gran === 'word') {
+          var re = /\w+|[^\w]/g;
+          var m;
+          while ((m = re.exec(str)) !== null) {
+            list.push({ segment: m[0], index: m.index, input: str, isWordLike: /\w/.test(m[0]) });
+          }
+        } else if (gran === 'sentence') {
+          var sRe = /[^.!?]+[.!?]*\s*/g;
+          var sm;
+          while ((sm = sRe.exec(str)) !== null) {
+            list.push({ segment: sm[0], index: sm.index, input: str });
+          }
+        } else {
+          var idx = 0;
+          for (var ch of Arr.from(str)) {
+            list.push({ segment: ch, index: idx, input: str });
+            idx += ch.length;
+          }
+        }
+        var segObj = {
+          containing: function (codeUnitIndex) {
+            for (var k = 0; k < list.length; k++) {
+              var e = list[k];
+              if (codeUnitIndex >= e.index && codeUnitIndex < e.index + e.segment.length) return e;
+            }
+            return undefined;
+          }
+        };
+        segObj[g.Symbol.iterator] = function () {
+          return list[g.Symbol.iterator]();
+        };
+        return segObj;
+      };
+      defineMethod(g.Intl, 'Segmenter', FallbackSegmenter);
+      applied.push('Intl.Segmenter');
+    }
   }
 
   /**
@@ -1041,11 +1169,52 @@
         }
       }
 
+      var getNativeCompilerBridge = function () {
+        return (
+          g.webkit &&
+          g.webkit.messageHandlers &&
+          g.webkit.messageHandlers.__safariRebornCompiler
+        );
+      };
+
+      var compilerBridge = getNativeCompilerBridge();
+      var isTopWindow = true;
+      try {
+        if (g.top && g.self && g.top !== g.self) isTopWindow = false;
+      } catch (_) {}
+
+      if (isTopWindow && compilerBridge && typeof compilerBridge.postMessage === 'function') {
+        try {
+          compilerBridge.postMessage({
+            cmd: 'resetPageStyles',
+            origin: (g.location && g.location.origin) || ''
+          });
+        } catch (_) {}
+      }
+
       var patchStyleNode = function (node) {
         if (!node || node.tagName !== 'STYLE' || node.__slfPatched) return;
         node.__slfPatched = true;
         var raw = node.textContent;
         if (!raw) return;
+        var bridge = getNativeCompilerBridge();
+        if (bridge && typeof bridge.postMessage === 'function') {
+          bridge
+            .postMessage({
+              cmd: 'compileCss',
+              url: (g.location && g.location.href) || '',
+              code: raw,
+              cspBlocked: false,
+              origin: (g.location && g.location.origin) || ''
+            })
+            .then(function (res) {
+              if (res && res.ok && res.changed && typeof res.css === 'string') {
+                node.textContent = res.css;
+              }
+            })
+            .catch(function () {});
+          return;
+        }
         var next = transformCssForLegacyWebKit(raw, caps);
         if (next !== raw) {
           node.textContent = next;
@@ -1055,6 +1224,7 @@
       var patchedLinkCount = 0;
       var inlineStyleCspChecked = false;
       var inlineStyleBlockedByCsp = false;
+      var cssLinkChain = Promise.resolve();
 
       var checkInlineStyleAllowedByCsp = function () {
         if (inlineStyleCspChecked) return !inlineStyleBlockedByCsp;
@@ -1074,6 +1244,25 @@
         return !inlineStyleBlockedByCsp;
       };
 
+      var recordExternalCssApplied = function () {
+        patchedLinkCount++;
+        var tagPrefix = 'ExternalCSS(';
+        var idx = -1;
+        for (var m = 0; m < applied.length; m++) {
+          if (applied[m].indexOf(tagPrefix) === 0) {
+            idx = m;
+            break;
+          }
+        }
+        var label = 'ExternalCSS(' + patchedLinkCount + ')';
+        if (idx === -1) applied.push(label);
+        else applied[idx] = label;
+
+        if (typeof doc.dispatchEvent === 'function' && typeof g.CustomEvent === 'function') {
+          doc.dispatchEvent(new g.CustomEvent('__SafariLegacyFixPing__'));
+        }
+      };
+
       var patchLinkNode = function (link) {
         if (!link || link.tagName !== 'LINK' || link.__slfPatched) return;
         var rel = (link.getAttribute ? link.getAttribute('rel') : link.rel) || '';
@@ -1081,38 +1270,99 @@
         var href = link.href || (link.getAttribute && link.getAttribute('href'));
         if (!href || typeof g.fetch !== 'function') return;
         if (link.disabled) return;
-        // Skip heavy multi-MB CSS fetch & compile immediately if page CSP (`style-src 'self'`) blocks inline `<style>`!
-        if (!checkInlineStyleAllowedByCsp()) {
+
+        var inlineAllowed = checkInlineStyleAllowedByCsp();
+        var bridge = getNativeCompilerBridge();
+        var hasNativeBridge = Boolean(bridge && typeof bridge.postMessage === 'function');
+
+        // Without native `_WKUserStyleSheet` bridge, inline `<style>` replacement is impossible under `style-src 'self'`
+        if (!inlineAllowed && !hasNativeBridge) {
           link.__slfPatched = true;
           return;
         }
 
         link.__slfPatched = true;
+        var pageOrigin = (g.location && g.location.origin) || '';
+        var resolvedHref = href;
         var isSameOrigin = false;
         try {
-          isSameOrigin =
-            new g.URL(href, g.location ? g.location.href : undefined).origin ===
-            (g.location && g.location.origin);
+          var u = new g.URL(href, g.location ? g.location.href : undefined);
+          resolvedHref = u.href;
+          isSameOrigin = u.origin === pageOrigin;
         } catch (_) {}
 
-        g.fetch(href, {
-          credentials: isSameOrigin ? 'same-origin' : 'omit',
-          cache: 'force-cache'
-        })
+        var rawFetchPromise = g
+          .fetch(resolvedHref, {
+            credentials: isSameOrigin ? 'same-origin' : 'omit',
+            cache: 'force-cache'
+          })
           .then(function (res) {
             if (!res || !res.ok) return null;
             return res.text();
           })
+          .catch(function () {
+            return null;
+          });
+
+        // Process external `<link>` compilation/injection in strict DOM sequence so cascade order is preserved!
+        cssLinkChain = cssLinkChain
+          .then(function () {
+            return rawFetchPromise;
+          })
           .then(function (rawCss) {
             if (!rawCss || !link.parentNode) return;
+
+            if (hasNativeBridge) {
+              return bridge
+                .postMessage({
+                  cmd: 'compileCss',
+                  url: resolvedHref,
+                  code: rawCss,
+                  cspBlocked: !inlineAllowed,
+                  origin: pageOrigin
+                })
+                .then(function (res) {
+                  if (!res || !res.ok) return;
+                  if (!inlineAllowed) {
+                    if (res.injectedViaUserStyleSheet) {
+                      // Keep `<link>` in DOM (only set `disabled = true`) so Vite's `__vitePreload`
+                      // `querySelector('link[href=...]')` deduplication check sees it and never loops!
+                      link.disabled = true;
+                      recordExternalCssApplied();
+                    }
+                    return;
+                  }
+                  if (!res.changed || typeof res.css !== 'string') return;
+                  var nativeStyle = doc.createElement('style');
+                  nativeStyle.__slfPatched = true;
+                  if (nativeStyle.setAttribute) {
+                    nativeStyle.setAttribute('data-slf-href', resolvedHref);
+                    var mAttr = link.getAttribute && link.getAttribute('media');
+                    if (mAttr) nativeStyle.setAttribute('media', convertMediaPreludeRanges(mAttr));
+                  }
+                  nativeStyle.textContent = res.css;
+                  if (link.parentNode.insertBefore) {
+                    link.parentNode.insertBefore(nativeStyle, link.nextSibling || null);
+                  } else {
+                    link.parentNode.appendChild(nativeStyle);
+                  }
+                  if (nativeStyle.sheet === null) {
+                    if (nativeStyle.remove) nativeStyle.remove();
+                    return;
+                  }
+                  link.disabled = true;
+                  recordExternalCssApplied();
+                });
+            }
+
             var transformed = transformCssForLegacyWebKit(rawCss, caps);
             if (transformed === rawCss) return;
 
-            var rebased = rebaseRelativeCssUrls(transformed, href, g.URL);
+            var rebased = rebaseRelativeCssUrls(transformed, resolvedHref, g.URL);
             var replacementStyle = doc.createElement('style');
             replacementStyle.__slfPatched = true;
             if (replacementStyle.setAttribute) {
-              replacementStyle.setAttribute('data-slf-href', href);
+              replacementStyle.setAttribute('data-slf-href', resolvedHref);
               var mediaAttr = link.getAttribute && link.getAttribute('media');
               if (mediaAttr) {
                 replacementStyle.setAttribute('media', convertMediaPreludeRanges(mediaAttr));
@@ -1120,8 +1370,6 @@
             }
             replacementStyle.textContent = rebased;
 
-            // Insert at exact position of `<link>` to preserve cascade order,
-            // BUT verify `replacementStyle.sheet` wasn't blocked by `CSP: style-src 'self'` before disabling `<link>`!
             if (link.parentNode.insertBefore) {
               link.parentNode.insertBefore(replacementStyle, link.nextSibling || null);
             } else {
@@ -1129,30 +1377,12 @@
             }
 
             if (replacementStyle.sheet === null) {
-              // Page CSP (`style-src 'self'`) blocked inline `<style>` — keep original `<link>` intact so page doesn't lose all CSS!
               if (replacementStyle.remove) replacementStyle.remove();
               return;
             }
 
             link.disabled = true;
-            if (link.remove) link.remove();
-
-            patchedLinkCount++;
-            var tagPrefix = 'ExternalCSS(';
-            var idx = -1;
-            for (var m = 0; m < applied.length; m++) {
-              if (applied[m].indexOf(tagPrefix) === 0) {
-                idx = m;
-                break;
-              }
-            }
-            var label = 'ExternalCSS(' + patchedLinkCount + ')';
-            if (idx === -1) applied.push(label);
-            else applied[idx] = label;
-
-            if (typeof doc.dispatchEvent === 'function' && typeof g.CustomEvent === 'function') {
-              doc.dispatchEvent(new g.CustomEvent('__SafariLegacyFixPing__'));
-            }
+            recordExternalCssApplied();
           })
           .catch(function () {});
       };

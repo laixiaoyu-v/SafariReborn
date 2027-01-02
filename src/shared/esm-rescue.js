@@ -1352,6 +1352,14 @@
       }
     }
 
+    function getNativeCompilerBridge() {
+      return (
+        g.webkit &&
+        g.webkit.messageHandlers &&
+        g.webkit.messageHandlers.__safariRebornCompiler
+      );
+    }
+
     function getNativePageEvalBridge() {
       return (
         g.webkit &&
@@ -1360,14 +1368,46 @@
       );
     }
 
+    function makeMetaObject(moduleUrl) {
+      return {
+        url: moduleUrl,
+        resolve: function (spec) {
+          return resolveSpecifier(String(spec), moduleUrl);
+        }
+      };
+    }
+
     /**
-     * Compiles a transpiled ES module body into an async function `(__slf_import, __slf_exports, __slf_meta) => Promise`
+     * Compiles a raw ES module into an async function `(__slf_import, __slf_exports, __slf_meta) => Promise`
      * directly inside `pageWorld`:
-     * 1. Fast path: `new AsyncFunction(...)` when page CSP permits `'unsafe-eval'`.
-     * 2. Strict-CSP path: Native Objective-C `-[WKWebView evaluateJavaScript:inFrame:inContentWorld:pageWorld]` via `__safariRebornPageEval`,
-     *    which runs `JSExecState::profiledEvaluate` in C++ and bypasses `'unsafe-eval'` & `script-src` CSP completely!
+     * 1. Native Rust SWC background compiler path (`__safariRebornCompiler`): parses & lowers AST in native ARM64
+     *    background thread and registers factory directly via C++ `evaluateJavaScript:inContentWorld:pageWorld`.
+     * 2. Fallback path (Node tests / Userscript): JS lexical transpiler + `AsyncFunction` / `__safariRebornPageEval`.
      */
-    function compileModuleFunction(moduleKey, transformedBody) {
+    function compileRawModuleFactory(moduleKey, rawSource) {
+      var compilerBridge = getNativeCompilerBridge();
+      if (compilerBridge && typeof compilerBridge.postMessage === 'function') {
+        return compilerBridge
+          .postMessage({
+            cmd: 'compileAndRegisterEsm',
+            key: moduleKey,
+            code: rawSource
+          })
+          .then(function (res) {
+            if (!res || res.ok === false) {
+              throw new g.Error((res && res.error) || 'Native SWC compile failed for ' + moduleKey);
+            }
+            var map = g.__SLF_ESM_FN__;
+            var compiledFn = map && map[moduleKey];
+            if (map) delete map[moduleKey];
+            if (typeof compiledFn !== 'function') {
+              throw new g.Error('Native SWC compiler did not register factory for ' + moduleKey);
+            }
+            return compiledFn;
+          });
+      }
+
+      var transformedBody = transformModernJsModule(rawSource);
       var bodyWithUrl = transformedBody + '\n//# sourceURL=' + moduleKey;
       try {
         var fn = new AsyncFunction('__slf_import', '__slf_exports', '__slf_meta', bodyWithUrl);
@@ -1396,6 +1436,19 @@
     }
 
     function executeGlobalClassicCodeAsync(rawSource, scriptUrl) {
+      var compilerBridge = getNativeCompilerBridge();
+      if (compilerBridge && typeof compilerBridge.postMessage === 'function') {
+        return compilerBridge
+          .postMessage({
+            cmd: 'compileAndEvalClassic',
+            key: scriptUrl,
+            code: rawSource
+          })
+          .then(function (res) {
+            return Boolean(res && res.ok && res.changed);
+          });
+      }
+
       var cleaned = rewriteSyntaxTokens(rawSource);
       if (cleaned === rawSource) return Promise.resolve(false);
       var sloppy = cleaned.replace(/^(?:\s*(['"])use strict\1\s*;?)+/, '');
@@ -1486,7 +1539,6 @@
 
       var exportsObj = Object.create(null);
       Object.defineProperty(exportsObj, Symbol.toStringTag, { value: 'Module' });
-      Object.defineProperty(exportsObj, '__esModule', { value: true });
 
       var nextChain = Object.assign(Object.create(null), chain);
       nextChain[url] = true;
@@ -1499,12 +1551,11 @@
             return exportsObj;
           } catch (_) {}
         }
-        var transformed = transformModernJsModule(rawSource);
-        return compileModuleFunction(url, transformed).then(function (fn) {
+        return compileRawModuleFactory(url, rawSource).then(function (fn) {
           var childImport = function (childSpec) {
             return loadModuleSafe(String(childSpec), url, nextChain);
           };
-          return fn(childImport, exportsObj, { url: url }).then(function () {
+          return fn(childImport, exportsObj, makeMetaObject(url)).then(function () {
             finalized[url] = exportsObj;
             return exportsObj;
           });
@@ -1519,12 +1570,12 @@
       var base = currentBaseUrl();
       var virtualUrl = base.replace(/#.*$/, '') + '__slf_inline_mod_' + (++inlineModSeq) + '.js';
       var exportsObj = Object.create(null);
-      var transformed = transformModernJsModule(inlineCode);
-      return compileModuleFunction(virtualUrl, transformed).then(function (fn) {
+      Object.defineProperty(exportsObj, Symbol.toStringTag, { value: 'Module' });
+      return compileRawModuleFactory(virtualUrl, inlineCode).then(function (fn) {
         var childImport = function (childSpec) {
           return loadModuleSafe(String(childSpec), base, null);
         };
-        return fn(childImport, exportsObj, { url: base });
+        return fn(childImport, exportsObj, makeMetaObject(base));
       });
     }
 
