@@ -1603,19 +1603,107 @@
       }
     }
 
-    function resolveSpecifier(spec, parentUrl) {
-      var base = currentBaseUrl();
-      if (importMap.imports && Object.prototype.hasOwnProperty.call(importMap.imports, spec)) {
-        return new g.URL(importMap.imports[spec], base).href;
+    function isUrlLikeSpecifier(spec) {
+      if (typeof spec !== 'string' || !spec) return false;
+      if (spec.charAt(0) === '/' || spec.charAt(0) === '.' || spec === '.') return true;
+      try {
+        new g.URL(spec);
+        return true;
+      } catch (_) {
+        return false;
       }
-      var keys = Object.keys(importMap.imports || {});
-      for (var i = 0; i < keys.length; i++) {
-        var k = keys[i];
-        if (k.slice(-1) === '/' && spec.indexOf(k) === 0) {
-          return new g.URL(importMap.imports[k] + spec.slice(k.length), base).href;
+    }
+
+    function lookupImportMapEntry(specMap, spec, resolvedUrl, isUrlLike, mapBaseUrl) {
+      if (!specMap || typeof specMap !== 'object') return null;
+      var exactKey = isUrlLike ? resolvedUrl : spec;
+      if (exactKey && Object.prototype.hasOwnProperty.call(specMap, exactKey)) {
+        var mapped = specMap[exactKey];
+        if (typeof mapped === 'string' && mapped.length > 0) {
+          try {
+            return new g.URL(mapped, mapBaseUrl).href;
+          } catch (_) {
+            return mapped;
+          }
         }
       }
-      return new g.URL(spec, parentUrl || base).href;
+      // Trailing-slash prefix mappings (e.g. "pkg/": "https://cdn/pkg/" or "https://.../assets/": "https://.../v2/")
+      var keys = Object.keys(specMap);
+      var bestPrefix = '';
+      var bestTarget = '';
+      for (var i = 0; i < keys.length; i++) {
+        var k = keys[i];
+        if (k.slice(-1) !== '/') continue;
+        var normKey = k;
+        if (isUrlLikeSpecifier(k)) {
+          try {
+            normKey = new g.URL(k, mapBaseUrl).href;
+          } catch (_) {}
+        }
+        var candidate = isUrlLike ? resolvedUrl : spec;
+        if (candidate && candidate.indexOf(normKey) === 0 && normKey.length > bestPrefix.length) {
+          bestPrefix = normKey;
+          bestTarget = specMap[k];
+        }
+      }
+      if (bestPrefix && typeof bestTarget === 'string' && bestTarget.length > 0) {
+        var suffix = (isUrlLike ? resolvedUrl : spec).slice(bestPrefix.length);
+        try {
+          return new g.URL(bestTarget + suffix, mapBaseUrl).href;
+        } catch (_) {
+          return bestTarget + suffix;
+        }
+      }
+      return null;
+    }
+
+    function resolveSpecifier(spec, parentUrl) {
+      var specStr = String(spec);
+      var base = currentBaseUrl();
+      var mapBaseUrl = base || 'https://github.com/';
+      var parentBase = parentUrl || base;
+      var urlLike = isUrlLikeSpecifier(specStr);
+      var resolvedUrl = null;
+      if (urlLike) {
+        try {
+          resolvedUrl = new g.URL(specStr, parentBase).href;
+        } catch (_) {
+          resolvedUrl = specStr;
+        }
+      }
+
+      // 1. Check importMap.scopes first (most specific matching scope prefix wins, per WHATWG HTML Import Maps spec)
+      if (importMap.scopes && typeof importMap.scopes === 'object' && parentBase) {
+        var matchingScopes = [];
+        var scopeKeys = Object.keys(importMap.scopes);
+        for (var sIdx = 0; sIdx < scopeKeys.length; sIdx++) {
+          var rawPrefix = scopeKeys[sIdx];
+          var normPrefix = rawPrefix;
+          try {
+            normPrefix = new g.URL(rawPrefix, mapBaseUrl).href;
+          } catch (_) {}
+          if (parentBase.indexOf(normPrefix) === 0) {
+            matchingScopes.push({ len: normPrefix.length, map: importMap.scopes[rawPrefix] });
+          }
+        }
+        matchingScopes.sort(function (a, b) { return b.len - a.len; });
+        for (var mIdx = 0; mIdx < matchingScopes.length; mIdx++) {
+          var scMap = matchingScopes[mIdx].map;
+          if (scMap && scMap.imports && typeof scMap.imports === 'object') {
+            scMap = scMap.imports;
+          }
+          var scopedHit = lookupImportMapEntry(scMap, specStr, resolvedUrl, urlLike, mapBaseUrl);
+          if (scopedHit) return scopedHit;
+        }
+      }
+
+      // 2. Check top-level importMap.imports (WHATWG spec: resolve relative/absolute URL first, THEN remap via URL key!)
+      var topHit = lookupImportMapEntry(importMap.imports, specStr, resolvedUrl, urlLike, mapBaseUrl);
+      if (topHit) return topHit;
+
+      // 3. Fallback: resolve relative/absolute URL against parent module URL
+      if (resolvedUrl) return resolvedUrl;
+      return new g.URL(specStr, parentBase).href;
     }
 
     function loadModuleSafe(spec, parentUrl, visiting) {

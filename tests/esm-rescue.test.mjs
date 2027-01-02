@@ -537,6 +537,122 @@ test('Stale GitHub rolldown-runtime 404 recovery: retries with cache reload, shi
   assert.equal(ctx.__STALE_ROLLDOWN_SHIM_OK__, true, 'Rolldown runtime shim allows consumer module to execute cleanly');
 });
 
+test('GitHub logged-in ImportMap URL remapping: resolves relative ./rolldown-runtime-eil0g4P7.js then remaps via importmap key to live rolldown-runtime-DGlOAa5b.js (ZERO 404)', async () => {
+  const fetchedUrls = [];
+  const moduleScripts = [
+    {
+      src: 'https://github.githubassets.com/assets/index-DM4EFzy3.js',
+      getAttribute: (k) => (k === 'src' ? 'https://github.githubassets.com/assets/index-DM4EFzy3.js' : null)
+    }
+  ];
+
+  const fakeDoc = {
+    readyState: 'complete',
+    documentElement: { nodeType: 1, tagName: 'HTML' },
+    querySelector(sel) {
+      if (sel === 'script[type="module"]') return moduleScripts[0];
+      return null;
+    },
+    querySelectorAll(sel) {
+      if (sel === 'script[type="module"]') return moduleScripts;
+      if (sel === 'script[type="importmap"]') {
+        return [
+          {
+            textContent: JSON.stringify({
+              imports: {
+                react: 'https://github.githubassets.com/assets/react-8fde0d8abb63d2b8.js',
+                'https://github.githubassets.com/assets/rolldown-runtime-eil0g4P7.js':
+                  'https://github.githubassets.com/assets/rolldown-runtime-DGlOAa5b.js',
+                'https://github.githubassets.com/assets/router-rShUiRWW.js':
+                  'https://github.githubassets.com/assets/router-Cj0QkStn.js'
+              },
+              scopes: {
+                'https://github.githubassets.com/assets/': {
+                  'https://github.githubassets.com/assets/local-pkg/':
+                    'https://github.githubassets.com/assets/remapped-pkg/'
+                }
+              }
+            })
+          }
+        ];
+      }
+      return [];
+    },
+    addEventListener() {},
+    dispatchEvent() {}
+  };
+
+  const ctx = vm.createContext({
+    URL,
+    Error,
+    Object,
+    Symbol,
+    Promise,
+    setTimeout,
+    clearTimeout,
+    location: { href: 'https://github.com/laixiaoyu-v/repo', origin: 'https://github.com' },
+    fetch: async (url) => {
+      const u = String(url);
+      fetchedUrls.push(u);
+      if (u.includes('rolldown-runtime-eil0g4P7.js')) {
+        return { ok: false, status: 404, text: async () => '' };
+      }
+      if (u.endsWith('rolldown-runtime-DGlOAa5b.js')) {
+        return { ok: true, status: 200, text: async () => 'export const r = (m) => m; export const __RUNTIME_LIVE__ = true;' };
+      }
+      if (u.endsWith('/mod.js')) {
+        return { ok: true, status: 200, text: async () => 'export const a = 7;' };
+      }
+      return {
+        ok: true,
+        status: 200,
+        text: async () =>
+          'import { r } from "./rolldown-runtime-eil0g4P7.js"; import { a } from "./local-pkg/mod.js"; globalThis.__GH_REMAP_OK__ = (typeof r === "function") && (a === 7);'
+      };
+    },
+    webkit: {
+      messageHandlers: {
+        __safariRebornCompiler: {
+          postMessage: async (req) => {
+            if (req.cmd === 'compileAndRegisterEsm') {
+              const compiled = ctx.__SafariRebornEsmRescue__.transformModernJsModule(req.code);
+              vm.runInContext(
+                `(window.__SLF_ESM_FN__=window.__SLF_ESM_FN__||{})[${JSON.stringify(req.key)}]=async function(__slf_import,__slf_exports,__slf_meta){${compiled}\n};`,
+                ctx
+              );
+              return { ok: true };
+            }
+            return { ok: true };
+          }
+        }
+      }
+    },
+    addEventListener() {},
+    document: fakeDoc
+  });
+  ctx.window = ctx;
+  ctx.globalThis = ctx;
+
+  vm.runInContext(rescueSource, ctx);
+  const report = { applied: [], errors: [] };
+  ctx.__SafariRebornEsmRescue__.bootEsmRescueIfNeeded(ctx, report, { forceTranspile: true });
+
+  await new Promise((r) => setTimeout(r, 40));
+
+  assert.equal(report.errors.length, 0, 'Must not report any 404 error');
+  assert.equal(
+    fetchedUrls.some((u) => /rolldown-runtime-eil0g4P7\.js$/.test(u)),
+    false,
+    'Must NOT fetch obsolete rolldown-runtime-eil0g4P7.js; must remap via importmap first'
+  );
+  assert.ok(
+    fetchedUrls.some((u) => /rolldown-runtime-DGlOAa5b\.js$/.test(u)),
+    'Must fetch remapped live rolldown-runtime-DGlOAa5b.js'
+  );
+  assert.equal(ctx.__GH_REMAP_OK__, true, 'Relative imports resolved through importmap keys and scopes');
+});
+
+
 
 
 

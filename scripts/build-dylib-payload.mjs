@@ -57,9 +57,30 @@ function buildDylibPayloads() {
   // while heavy JS/ESM & CSS AST lowering runs off-main-thread inside the embedded ARM64 Rust (SWC + LightningCSS) engine!
   const pageWorldScript = `/*__SLF_PAGE_V${exactVersion}__*/(function () {
   'use strict';
-  if (window.__SAFARI_REBORN_DYLIB_PAGE__) return;
+  var __slfNewVer = ${JSON.stringify(exactVersion)};
+  function __slfParseVer(v) {
+    if (typeof v !== 'string') return [0, 0, 0];
+    var m = v.match(/(\\d+)\\.(\\d+)\\.(\\d+)/);
+    return m ? [Number(m[1]) || 0, Number(m[2]) || 0, Number(m[3]) || 0] : [0, 0, 0];
+  }
+  function __slfIsNewer(a, b) {
+    var pa = __slfParseVer(a), pb = __slfParseVer(b);
+    for (var i = 0; i < 3; i++) {
+      if (pa[i] !== pb[i]) return pa[i] > pb[i];
+    }
+    return false;
+  }
+  if (window.__SAFARI_REBORN_DYLIB_PAGE__ && !__slfIsNewer(__slfNewVer, window.__SAFARI_REBORN_VERSION__)) return;
+  if (window.__SAFARI_REBORN_DYLIB_PAGE__) {
+    try {
+      var __oldSlfUi = document.getElementById('__safari_reborn_ui__');
+      if (__oldSlfUi && __oldSlfUi.parentNode) __oldSlfUi.parentNode.removeChild(__oldSlfUi);
+    } catch (_) {}
+    window.__SAFARI_LEGACY_FIX_INSTALLED__ = false;
+    window.__SAFARI_LEGACY_FIX_REPORT__ = null;
+  }
   window.__SAFARI_REBORN_DYLIB_PAGE__ = true;
-  window.__SAFARI_REBORN_VERSION__ = ${JSON.stringify(exactVersion)};
+  window.__SAFARI_REBORN_VERSION__ = __slfNewVer;
 
   var isTopFrame = false;
   try { isTopFrame = window.top === window.self; } catch (_) {}

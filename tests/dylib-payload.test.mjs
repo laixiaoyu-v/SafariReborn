@@ -29,7 +29,8 @@ test('Chrome dylib v3.0+ payload strips bloated core-js-bundle (<180 KB), auto-s
   assert.ok(isoCode.startsWith(`/*__SLF_ISO_V${pkg.version}__*/`));
   assert.doesNotMatch(pageCode, /core-js-pure|__core-js_shared__/);
   assert.ok(
-    pageCode.includes(`window.__SAFARI_REBORN_VERSION__ = ${JSON.stringify(pkg.version)};`),
+    pageCode.includes(`var __slfNewVer = ${JSON.stringify(pkg.version)};`) &&
+      pageCode.includes(`/*__SLF_PAGE_V${pkg.version}__*/`),
     `payload-page.js must embed exact package.json version (${pkg.version}) for settings panel UI`
   );
   assert.ok(
@@ -242,3 +243,66 @@ test('Chrome dylib v3.0 Native __safariRebornCompiler bridge: compiles strict-CS
   assert.equal(vm.runInContext('globalThis.__HUB_DIRECT_MAIN_WORLD__', pageCtx), true);
   assert.equal(vm.runInContext('window.__SAFARI_LEGACY_FIX_REPORT__.errors.length', pageCtx), 0);
 });
+
+test('Version takeover guard: newer dylib payload takes over when an older version script ran first', () => {
+  const pageCode = fs.readFileSync(path.join(genDir, 'payload-page.js'), 'utf8');
+  const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8'));
+
+  function runUnderVersion(prevVersion) {
+    let reachedInstall = false;
+    const fakeDoc = {
+      readyState: 'loading',
+      documentElement: { style: { setProperty() {} }, appendChild() {} },
+      head: { appendChild() {} },
+      body: { appendChild() {} },
+      getElementById() { return null; },
+      createElement() {
+        return {
+          tagName: 'DIV',
+          style: {},
+          setAttribute() {},
+          appendChild() {},
+          addEventListener() {},
+          querySelector() { return null; },
+          querySelectorAll() { return []; }
+        };
+      },
+      querySelector() { return null; },
+      querySelectorAll() { return []; },
+      addEventListener() {},
+      dispatchEvent() {}
+    };
+    const ctx = vm.createContext({
+      URL, Error, Object, Symbol, Promise, RegExp, Array, Math, Date, Number, String, Boolean,
+      setTimeout, clearTimeout,
+      location: { hostname: 'github.com', href: 'https://github.com/', origin: 'https://github.com', hash: '', reload() {} },
+      navigator: { userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 15_7 like Mac OS X) CriOS/124.0 Mobile/15E148 Safari/604.1' },
+      localStorage: { getItem() { return null; }, setItem() {} },
+      addEventListener() {},
+      document: fakeDoc
+    });
+    ctx.window = ctx;
+    ctx.self = ctx;
+    ctx.top = ctx;
+    ctx.globalThis = ctx;
+    ctx.__SAFARI_REBORN_DYLIB_PAGE__ = true;
+    ctx.__SAFARI_REBORN_VERSION__ = prevVersion;
+    // Spy on installLegacyFixes to confirm whether the payload proceeded
+    const origDefine = vm.runInContext(pageCode, ctx);
+    return {
+      version: ctx.__SAFARI_REBORN_VERSION__,
+      installed: Boolean(ctx.__SAFARI_LEGACY_FIX_INSTALLED__)
+    };
+  }
+
+  // Older version (e.g. 3.0.1) must be superseded by current pkg.version!
+  const upgraded = runUnderVersion('3.0.1');
+  assert.equal(upgraded.version, pkg.version, 'Newer payload must take over and update __SAFARI_REBORN_VERSION__');
+  assert.equal(upgraded.installed, true, 'Newer payload must run installLegacyFixes after takeover');
+
+  // Same version must early-return and not reinstall
+  const same = runUnderVersion(pkg.version);
+  assert.equal(same.version, pkg.version);
+  assert.equal(same.installed, false, 'Same version payload must early-return');
+});
+
