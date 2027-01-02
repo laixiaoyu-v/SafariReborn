@@ -304,6 +304,35 @@ ${esmRescueCode}
     }
 
     if (window.__SafariRebornEsmRescue__) {
+      // Forward any console.error / React ErrorBoundary errors in isolatedWorld to pageWorld panel!
+      if (window.console && typeof window.console.error === 'function' && !window.console.error.__slfIsoWrapped) {
+        var origIsoErr = window.console.error.bind(window.console);
+        var wrappedIsoErr = function error() {
+          try {
+            var parts = [];
+            var hasErr = false;
+            for (var i = 0; i < arguments.length; i++) {
+              var a = arguments[i];
+              if (a && a instanceof Error) {
+                hasErr = true;
+                parts.push((a.name || 'Error') + ': ' + (a.message || '') + (a.stack ? ' @ ' + String(a.stack).split('\\n')[1] : ''));
+              } else if (typeof a === 'string') {
+                parts.push(a);
+              }
+            }
+            var msg = parts.join(' ').trim();
+            if (hasErr || msg.indexOf('hub:') !== -1) {
+              isoReport.errors.push({ type: 'IsolatedConsoleError', message: msg.slice(0, 260), source: '', line: 0 });
+              document.dispatchEvent(new CustomEvent('__SafariRebornIsolatedReport__', { detail: JSON.stringify(isoReport) }));
+              document.dispatchEvent(new CustomEvent('__SafariLegacyFixPing__'));
+            }
+          } catch (_) {}
+          return origIsoErr.apply(window.console, arguments);
+        };
+        wrappedIsoErr.__slfIsoWrapped = true;
+        try { window.console.error = wrappedIsoErr; } catch (_) {}
+      }
+
       // Always install isolatedWorld rescue so late async module SyntaxErrors (after DOMContentLoaded) are caught too!
       var effectiveOpts = {
         forceTranspile: Boolean(siteCfg.forceTranspile || hadSyntaxCrash)

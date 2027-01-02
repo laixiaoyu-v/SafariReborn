@@ -1229,6 +1229,43 @@
     if (g.document && typeof g.document.addEventListener === 'function') {
       g.document.addEventListener('__SafariLegacyFixPing__', emitToContentScript);
     }
+
+    // Also capture React ErrorBoundary / framework `console.error("...", err)` logs so caught render crashes are visible in diagnostics!
+    if (g.console && typeof g.console.error === 'function' && !g.console.error.__slfWrapped) {
+      var origConsoleError = g.console.error.bind(g.console);
+      var wrappedConsoleError = function error() {
+        try {
+          var parts = [];
+          var hasErrObj = false;
+          for (var i = 0; i < arguments.length; i++) {
+            var arg = arguments[i];
+            if (arg && arg instanceof g.Error) {
+              hasErrObj = true;
+              parts.push((arg.name || 'Error') + ': ' + (arg.message || '') + (arg.stack ? ' @ ' + String(arg.stack).split('\n')[1] : ''));
+            } else if (typeof arg === 'string') {
+              parts.push(arg);
+            }
+          }
+          var joined = parts.join(' ').trim();
+          if (hasErrObj || joined.indexOf('hub:') !== -1 || joined.indexOf('Uncaught') !== -1) {
+            report.errors.push({
+              type: 'ConsoleError',
+              message: joined.slice(0, 260),
+              source: '',
+              line: 0
+            });
+            if (report.errors.length > 15) report.errors.shift();
+            emitToContentScript();
+          }
+        } catch (_) {}
+        return origConsoleError.apply(g.console, arguments);
+      };
+      wrappedConsoleError.__slfWrapped = true;
+      try {
+        g.console.error = wrappedConsoleError;
+      } catch (_) {}
+    }
+
     emitToContentScript();
   }
 
