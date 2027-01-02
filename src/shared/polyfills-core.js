@@ -1195,6 +1195,7 @@
         'error',
         function (evt) {
           var msg = String((evt && evt.message) || '');
+          if (!msg) return;
           var file = String((evt && evt.filename) || '');
           var isRegexSyntax =
             msg.indexOf('Invalid regular expression') !== -1 ||

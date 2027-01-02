@@ -1308,22 +1308,28 @@
       }
     }
 
+    function executeGlobalClassicCode(rawSource, scriptUrl) {
+      var cleaned = rewriteSyntaxTokens(rawSource);
+      // Strip leading `'use strict';` directives so indirect `eval` binds top-level `var` & `function` onto `globalThis`!
+      var sloppy = cleaned.replace(/^(?:\s*(['"])use strict\1\s*;?)+/, '');
+      var codeWithUrl = sloppy + '\n//# sourceURL=' + scriptUrl;
+      if (typeof g.eval === 'function') {
+        (0, g.eval)(codeWithUrl);
+      } else {
+        // eslint-disable-next-line no-new-func
+        new g.Function(codeWithUrl).call(g);
+      }
+      return cleaned !== rawSource;
+    }
+
     function rescueSingleClassicScript(scriptUrl) {
       if (!scriptUrl || rescuedClassicUrls[scriptUrl]) return;
       rescuedClassicUrls[scriptUrl] = true;
       replayer.beginRescueWindow();
       fetchScriptText(scriptUrl)
         .then(function (rawSource) {
-          var cleaned = rewriteSyntaxTokens(rawSource);
-          if (cleaned === rawSource) return;
-          // Execute in global scope (`(0, g.eval)`) so top-level `var` / `function` declarations land on `window`!
-          var codeWithUrl = cleaned + '\n//# sourceURL=' + scriptUrl;
-          if (typeof g.eval === 'function') {
-            (0, g.eval)(codeWithUrl);
-          } else {
-            // eslint-disable-next-line no-new-func
-            new g.Function(codeWithUrl).call(g);
-          }
+          var wasSyntaxFixed = executeGlobalClassicCode(rawSource, scriptUrl);
+          if (!wasSyntaxFixed) return;
           if (report && report.applied && report.applied.indexOf('ClassicScriptSyntaxRescue') === -1) {
             report.applied.push('ClassicScriptSyntaxRescue');
           }
@@ -1498,14 +1504,7 @@
                   return fetchScriptText(cSrc);
                 })
                 .then(function (rawClassic) {
-                  var cleanedClassic = rewriteSyntaxTokens(rawClassic);
-                  var codeWithUrl = cleanedClassic + '\n//# sourceURL=' + cSrc;
-                  if (typeof g.eval === 'function') {
-                    (0, g.eval)(codeWithUrl);
-                  } else {
-                    // eslint-disable-next-line no-new-func
-                    new g.Function(codeWithUrl).call(g);
-                  }
+                  executeGlobalClassicCode(rawClassic, cSrc);
                 })
                 .catch(function () {});
             })(preClassic[pc]);
@@ -1531,6 +1530,16 @@
                     source: src || 'inline-module',
                     line: 0
                   });
+                }
+                if (g.__SAFARI_REBORN_DYLIB_ISOLATED__ && doc.dispatchEvent && typeof g.CustomEvent === 'function') {
+                  try {
+                    doc.dispatchEvent(
+                      new g.CustomEvent('__SafariRebornIsolatedReport__', {
+                        detail: JSON.stringify(report)
+                      })
+                    );
+                    doc.dispatchEvent(new g.CustomEvent('__SafariLegacyFixPing__'));
+                  } catch (_) {}
                 }
               });
           })(pending[s]);

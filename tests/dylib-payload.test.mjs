@@ -342,7 +342,7 @@ test('api.hoody.com strict CSP regression: preserves <link> when style-src block
       ok: true,
       text: async () =>
         String(url).endsWith('shared.js')
-          ? 'window.storedSession = function () { return { kind: "ok" }; };'
+          ? "'use strict';\n\"use strict\";\nvar storedSession = function () { return { kind: 'ok' }; };"
           : 'class HubBoot { static { if (typeof storedSession !== "function") throw new Error("shared.js missing"); globalThis.__HOODY_HUB_BOOTED__ = storedSession().kind === "ok"; } }'
     }),
     location: pageCtx.location,
