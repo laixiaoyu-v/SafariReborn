@@ -250,3 +250,94 @@ test('Universal Web APIs: polyfills Constructable Stylesheets, ReadableStream as
   await vt.finished;
   assert.equal(vtRan, true);
 });
+
+test('Hoody Hub infinite-freeze regression: PolyfillCSSStyleSheet shadows WebIDL StyleSheet getters/setters/methods without Illegal invocation and routes strict-CSP adoptedStyleSheets through _WKUserStyleSheet', async () => {
+  // Simulate WebKit/Blink native `CSSStyleSheet` whose prototype accessors throw `TypeError: Illegal invocation`
+  // whenever invoked on a plain JS instance lacking the internal C++ `JSCSSStyleSheet` slot!
+  const nativeBrand = new WeakSet();
+  function WebIdlCSSStyleSheet() {
+    throw new TypeError('Illegal constructor');
+  }
+  const throwIfNotBranded = function () {
+    if (!nativeBrand.has(this)) {
+      throw new TypeError('Illegal invocation');
+    }
+  };
+  for (const prop of ['disabled', 'media', 'title', 'type', 'href', 'ownerNode', 'parentStyleSheet', 'ownerRule', 'cssRules', 'rules']) {
+    Object.defineProperty(WebIdlCSSStyleSheet.prototype, prop, {
+      configurable: true,
+      get: throwIfNotBranded,
+      set: throwIfNotBranded
+    });
+  }
+  for (const method of ['insertRule', 'deleteRule', 'addRule', 'removeRule']) {
+    WebIdlCSSStyleSheet.prototype[method] = throwIfNotBranded;
+  }
+
+  const compilerBridgeReqs = [];
+  const cspMountedStyles = [];
+  const fakeCspDoc = {
+    head: {
+      appendChild(el) { cspMountedStyles.push(el); }
+    },
+    createElement(tag) {
+      return {
+        tagName: String(tag).toUpperCase(),
+        // Simulate `CSP: style-src 'self'` rejecting inline `<style>` (`sheet === null`)
+        sheet: null,
+        textContent: '',
+        setAttribute() {},
+        remove() {
+          const idx = cspMountedStyles.indexOf(this);
+          if (idx !== -1) cspMountedStyles.splice(idx, 1);
+        }
+      };
+    },
+    addEventListener() {}
+  };
+
+  const g = {
+    Object,
+    Array,
+    Promise,
+    TypeError,
+    CSSStyleSheet: WebIdlCSSStyleSheet,
+    location: { origin: 'https://api.hoody.com', href: 'https://api.hoody.com/auth/home' },
+    webkit: {
+      messageHandlers: {
+        __safariRebornCompiler: {
+          postMessage: async (req) => {
+            compilerBridgeReqs.push(req);
+            return { ok: true, changed: true, injectedViaUserStyleSheet: true };
+          }
+        }
+      }
+    },
+    document: fakeCspDoc
+  };
+
+  webApis.installUniversalWebApis(g, { enabled: true, fixJs: true, fixCss: true }, (s) => s, []);
+
+  // 1. Must NOT throw `TypeError: Illegal invocation` on construction or property/method access!
+  const sheet = new g.CSSStyleSheet({ media: 'screen', disabled: false });
+  assert.equal(sheet instanceof WebIdlCSSStyleSheet, true, 'Preserves instanceof CSSStyleSheet');
+  assert.equal(sheet.disabled, false);
+  assert.equal(sheet.type, 'text/css');
+  assert.equal(sheet.href, null);
+  assert.equal(sheet.ownerNode, null);
+  assert.equal(sheet.cssRules.length, 0);
+
+  const idx = sheet.insertRule('[data-react-aria-pressable]{touch-action:pan-x pan-y pinch-zoom}', 0);
+  assert.equal(idx, 0);
+  assert.equal(sheet.cssRules.length, 1);
+
+  // 2. Under `CSP: style-src 'self'`, `document.adoptedStyleSheets = [sheet]` routes through `_WKUserStyleSheet` bridge!
+  fakeCspDoc.adoptedStyleSheets = [sheet];
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(cspMountedStyles.length, 0, 'Removes CSP-blocked inline <style> element');
+  assert.ok(
+    compilerBridgeReqs.some((r) => r.cmd === 'compileCss' && r.cspBlocked === true && r.code.includes('data-react-aria-pressable')),
+    'Forwards adoptedStyleSheets CSS to native _WKUserStyleSheet under style-src self'
+  );
+});
+

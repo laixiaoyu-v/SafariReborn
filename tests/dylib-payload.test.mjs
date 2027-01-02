@@ -8,8 +8,10 @@ import { fileURLToPath } from 'node:url';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const genDir = path.join(__dirname, '../dylib/generated');
 const panelPath = path.join(__dirname, '../src/ui/panel-ui.js');
+const pkgPath = path.join(__dirname, '../package.json');
 
-test('Chrome dylib v3.0 payload strips bloated core-js-bundle (<180 KB), preserves native Promise/JSON/Symbol, and keeps isolatedWorld <30 KB', () => {
+test('Chrome dylib v3.0+ payload strips bloated core-js-bundle (<180 KB), auto-syncs exact package.json version into panel UI, and keeps isolatedWorld <30 KB', () => {
+  const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8'));
   const headerPath = path.join(genDir, 'SafariRebornPayload.h');
   const pagePath = path.join(genDir, 'payload-page.js');
   const isoPath = path.join(genDir, 'payload-isolated.js');
@@ -23,13 +25,21 @@ test('Chrome dylib v3.0 payload strips bloated core-js-bundle (<180 KB), preserv
   const header = fs.readFileSync(headerPath, 'utf8');
   const panelCode = fs.readFileSync(panelPath, 'utf8');
 
-  assert.ok(pageCode.startsWith('/*__SLF_PAGE_V30__*/'));
-  assert.ok(isoCode.startsWith('/*__SLF_ISO_V30__*/'));
+  assert.ok(pageCode.startsWith(`/*__SLF_PAGE_V${pkg.version}__*/`));
+  assert.ok(isoCode.startsWith(`/*__SLF_ISO_V${pkg.version}__*/`));
   assert.doesNotMatch(pageCode, /core-js-pure|__core-js_shared__/);
+  assert.ok(
+    pageCode.includes(`window.__SAFARI_REBORN_VERSION__ = ${JSON.stringify(pkg.version)};`),
+    `payload-page.js must embed exact package.json version (${pkg.version}) for settings panel UI`
+  );
+  assert.ok(
+    header.includes(`#define SAFARI_REBORN_VERSION_CSTR ${JSON.stringify(pkg.version)}`),
+    'SafariRebornPayload.h embeds exact C version macro'
+  );
 
-  // Verify Safari 17.6 UA spoofing toggle remains absent and UI reflects v3.0 Rust SWC + LightningCSS engine
+  // Verify Safari 17.6 UA spoofing toggle remains absent and UI dynamically renders exactVer
   assert.doesNotMatch(panelCode, /伪装 iOS 17\.6 Safari/);
-  assert.match(panelCode, /v3\.0/);
+  assert.match(panelCode, /原生内核增强 v'\s*\+\s*exactVer/);
   assert.match(panelCode, /SWC/);
   assert.match(panelCode, /slfForceJs/);
   assert.match(panelCode, /slfBlockSw/);

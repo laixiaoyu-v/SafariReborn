@@ -46,8 +46,8 @@ static const void *kSLFWebViewUserStylesKey = &kSLFWebViewUserStylesKey;
 static NSString *const kSLFAvifHandlerName = @"__safariRebornAvif";
 static NSString *const kSLFPageEvalHandlerName = @"__safariRebornPageEval";
 static NSString *const kSLFCompilerHandlerName = @"__safariRebornCompiler";
-static NSString *const kSLFPageMarkerPrefix = @"/*__SLF_PAGE_V30__*/";
-static NSString *const kSLFIsoMarkerPrefix = @"/*__SLF_ISO_V30__*/";
+static NSString *const kSLFPageMarkerPrefix = @"/*__SLF_PAGE_V" SAFARI_REBORN_VERSION_CSTR "__*/";
+static NSString *const kSLFIsoMarkerPrefix = @"/*__SLF_ISO_V" SAFARI_REBORN_VERSION_CSTR "__*/";
 
 static uint64_t SLFFnv1a64(const void *bytes, size_t len) {
   const uint8_t *p = (const uint8_t *)bytes;
@@ -799,7 +799,7 @@ __attribute__((constructor))
 static void SafariRebornDylibInit(void) {
   @autoreleasepool {
     NSString *bundleId = [[NSBundle mainBundle] bundleIdentifier] ?: @"unknown";
-    os_log_info(OS_LOG_DEFAULT, "[SafariReborn.dylib v3.0] Injected into %{public}@ (iOS %{public}@)",
+    os_log_info(OS_LOG_DEFAULT, "[SafariReborn.dylib v" SAFARI_REBORN_VERSION_CSTR "] Injected into %{public}@ (iOS %{public}@)",
                 bundleId, [[UIDevice currentDevice] systemVersion]);
 
     Class uccClass = [WKUserContentController class];

@@ -17,6 +17,7 @@
   function initUserscriptUi(g, storageKey, currentConfig, report) {
     var doc = g.document;
     if (!doc) return;
+    var exactVer = String(g.__SAFARI_REBORN_VERSION__ || '3.0.1');
 
     // Only mount UI in top-level window, never inside iframes
     try {
@@ -196,7 +197,7 @@
         '<div class="sheet">' +
           '<div class="hdr">' +
             '<div>' +
-              '<div class="title">SafariReborn 原生内核增强 v3.0</div>' +
+              '<div class="title">SafariReborn 原生内核增强 v' + exactVer + '</div>' +
               '<div class="sub">' + (g.location.hostname || '本地页面') + ' · 内置 Rust (SWC + LightningCSS) 原生编译器</div>' +
             '</div>' +
             '<button class="close-btn" id="slfClose">关闭</button>' +
@@ -363,7 +364,7 @@
 
     // Expose programmatic API for verification page & console
     g.__SafariReborn__ = {
-      version: '3.0.0',
+      version: exactVer,
       report: report,
       config: currentConfig,
       openPanel: openPanel

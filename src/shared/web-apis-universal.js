@@ -37,13 +37,83 @@
     if (canConstructNative && 'adoptedStyleSheets' in doc) return;
 
     var NativeCSSStyleSheet = g.CSSStyleSheet;
+    var sheetSeq = 0;
+
+    function makeMediaList(initialText) {
+      var text = String(initialText || '');
+      return {
+        get mediaText() {
+          return text;
+        },
+        set mediaText(v) {
+          text = String(v == null ? '' : v);
+        },
+        get length() {
+          return text ? 1 : 0;
+        },
+        item: function (i) {
+          return i === 0 && text ? text : null;
+        },
+        appendMedium: function (m) {
+          text = text ? text + ', ' + m : String(m);
+        },
+        deleteMedium: function () {
+          text = '';
+        },
+        toString: function () {
+          return text;
+        }
+      };
+    }
+
+    function splitTopLevelCssRules(cssText) {
+      var rules = [];
+      var depth = 0;
+      var start = 0;
+      var inStr = '';
+      for (var i = 0; i < cssText.length; i++) {
+        var ch = cssText[i];
+        if (inStr) {
+          if (ch === '\\') {
+            i++;
+            continue;
+          }
+          if (ch === inStr) inStr = '';
+          continue;
+        }
+        if (ch === '"' || ch === "'") {
+          inStr = ch;
+        } else if (ch === '{') {
+          depth++;
+        } else if (ch === '}') {
+          if (depth > 0) depth--;
+          if (depth === 0) {
+            var r = cssText.slice(start, i + 1).trim();
+            if (r) rules.push({ cssText: r });
+            start = i + 1;
+          }
+        } else if (ch === ';' && depth === 0) {
+          var stmt = cssText.slice(start, i + 1).trim();
+          if (stmt) rules.push({ cssText: stmt });
+          start = i + 1;
+        }
+      }
+      var tail = cssText.slice(start).trim();
+      if (tail) rules.push({ cssText: tail });
+      return rules;
+    }
 
     function PolyfillCSSStyleSheet(options) {
-      this._options = options || {};
+      var opts = options || {};
+      this._id = ++sheetSeq;
+      this._options = opts;
       this._cssText = '';
+      this._rules = [];
       this._subscribers = [];
-      this.media = (options && options.media) || '';
-      this.disabled = Boolean(options && options.disabled);
+      this._media = makeMediaList(
+        opts.media && typeof opts.media === 'object' ? opts.media.mediaText : opts.media
+      );
+      this._disabled = Boolean(opts.disabled);
     }
 
     if (NativeCSSStyleSheet && NativeCSSStyleSheet.prototype) {
@@ -52,24 +122,190 @@
       } catch (_) {}
     }
 
-    PolyfillCSSStyleSheet.prototype.replaceSync = function replaceSync(text) {
-      var raw = String(text == null ? '' : text);
-      this._cssText = typeof transformCssFn === 'function' ? transformCssFn(raw) : raw;
-      for (var i = 0; i < this._subscribers.length; i++) {
-        this._subscribers[i](this._cssText);
+    function notifySheetSubscribers(sheet) {
+      for (var i = 0; i < sheet._subscribers.length; i++) {
+        sheet._subscribers[i](sheet._cssText, sheet._disabled);
       }
-    };
+    }
 
-    PolyfillCSSStyleSheet.prototype.replace = function replace(text) {
-      try {
-        this.replaceSync(text);
-        return Promise.resolve(this);
-      } catch (err) {
-        return Promise.reject(err);
+    // Shadow EVERY WebIDL accessor & method on StyleSheet.prototype / CSSStyleSheet.prototype so
+    // plain JS instances NEVER trigger C++ WebIDL brand checks (`TypeError: Illegal invocation`)!
+    Object.defineProperties(PolyfillCSSStyleSheet.prototype, {
+      disabled: {
+        configurable: true,
+        enumerable: true,
+        get: function () {
+          return Boolean(this._disabled);
+        },
+        set: function (v) {
+          this._disabled = Boolean(v);
+          notifySheetSubscribers(this);
+        }
+      },
+      media: {
+        configurable: true,
+        enumerable: true,
+        get: function () {
+          return this._media;
+        },
+        set: function (v) {
+          if (this._media) {
+            this._media.mediaText = v && typeof v === 'object' ? v.mediaText : String(v == null ? '' : v);
+          } else {
+            this._media = makeMediaList(v);
+          }
+        }
+      },
+      title: {
+        configurable: true,
+        enumerable: true,
+        get: function () {
+          return (this._options && this._options.title) || null;
+        }
+      },
+      type: {
+        configurable: true,
+        enumerable: true,
+        get: function () {
+          return 'text/css';
+        }
+      },
+      href: {
+        configurable: true,
+        enumerable: true,
+        get: function () {
+          return null;
+        }
+      },
+      ownerNode: {
+        configurable: true,
+        enumerable: true,
+        get: function () {
+          return null;
+        }
+      },
+      parentStyleSheet: {
+        configurable: true,
+        enumerable: true,
+        get: function () {
+          return null;
+        }
+      },
+      ownerRule: {
+        configurable: true,
+        enumerable: true,
+        get: function () {
+          return null;
+        }
+      },
+      cssRules: {
+        configurable: true,
+        enumerable: true,
+        get: function () {
+          return this._rules || [];
+        }
+      },
+      rules: {
+        configurable: true,
+        enumerable: true,
+        get: function () {
+          return this._rules || [];
+        }
+      },
+      replaceSync: {
+        configurable: true,
+        writable: true,
+        value: function replaceSync(text) {
+          var raw = String(text == null ? '' : text);
+          var transformed = typeof transformCssFn === 'function' ? transformCssFn(raw) : raw;
+          this._cssText = transformed;
+          this._rules = splitTopLevelCssRules(transformed);
+          notifySheetSubscribers(this);
+        }
+      },
+      replace: {
+        configurable: true,
+        writable: true,
+        value: function replace(text) {
+          try {
+            this.replaceSync(text);
+            return Promise.resolve(this);
+          } catch (err) {
+            return Promise.reject(err);
+          }
+        }
+      },
+      insertRule: {
+        configurable: true,
+        writable: true,
+        value: function insertRule(rule, index) {
+          var raw = String(rule == null ? '' : rule);
+          var transformed = typeof transformCssFn === 'function' ? transformCssFn(raw) : raw;
+          if (!this._rules) this._rules = [];
+          var idx = index === undefined ? 0 : Number(index) || 0;
+          if (idx < 0 || idx > this._rules.length) idx = this._rules.length;
+          this._rules.splice(idx, 0, { cssText: transformed });
+          this._cssText = this._rules.map(function (r) { return r.cssText; }).join('\n');
+          notifySheetSubscribers(this);
+          return idx;
+        }
+      },
+      deleteRule: {
+        configurable: true,
+        writable: true,
+        value: function deleteRule(index) {
+          if (!this._rules) return;
+          var idx = Number(index) || 0;
+          if (idx >= 0 && idx < this._rules.length) {
+            this._rules.splice(idx, 1);
+            this._cssText = this._rules.map(function (r) { return r.cssText; }).join('\n');
+            notifySheetSubscribers(this);
+          }
+        }
+      },
+      removeRule: {
+        configurable: true,
+        writable: true,
+        value: function removeRule(index) {
+          this.deleteRule(index);
+        }
+      },
+      addRule: {
+        configurable: true,
+        writable: true,
+        value: function addRule(selector, styleBlock, index) {
+          this.insertRule(String(selector || '*') + '{' + String(styleBlock || '') + '}', index);
+          return -1;
+        }
       }
-    };
+    });
 
     g.CSSStyleSheet = PolyfillCSSStyleSheet;
+
+    function getNativeCompilerBridge() {
+      return (
+        g.webkit &&
+        g.webkit.messageHandlers &&
+        g.webkit.messageHandlers.__safariRebornCompiler
+      );
+    }
+
+    function pushAdoptedSheetViaNativeBridge(sheet, cssText, isDisabled) {
+      var bridge = getNativeCompilerBridge();
+      if (!bridge || typeof bridge.postMessage !== 'function') return false;
+      var pageOrigin = (g.location && g.location.origin) || '';
+      var virtualUrl = (pageOrigin || 'https://localhost') + '/__slf_adopted_' + (sheet._id || 0) + '.css';
+      bridge
+        .postMessage({
+          cmd: 'compileCss',
+          url: virtualUrl,
+          code: isDisabled ? '/*disabled*/' : String(cssText || ''),
+          cspBlocked: true,
+          origin: pageOrigin
+        })
+        .catch(function () {});
+      return true;
+    }
 
     function installAdoptedProp(targetProtoOrObj) {
       if (!targetProtoOrObj || 'adoptedStyleSheets' in targetProtoOrObj) return;
@@ -93,7 +329,8 @@
           }
           this.__slfAdoptedNodes = [];
 
-          var container = this === doc ? doc.head || doc.documentElement : this;
+          var isDocTarget = this === doc;
+          var container = isDocTarget ? doc.head || doc.documentElement : this;
           if (!container || !doc.createElement) return;
 
           for (var i = 0; i < list.length; i++) {
@@ -106,14 +343,28 @@
               if (sheet.disabled) styleEl.disabled = true;
               container.appendChild(styleEl);
 
-              var listener = function (nextCss) {
-                styleEl.textContent = nextCss;
+              // Under strict `CSP: style-src 'self'`, `styleEl.sheet` is `null` — clean up the blocked `<style>`
+              // and route document-level `adoptedStyleSheets` directly through native `_WKUserStyleSheet`!
+              var useNativeCspBridge = false;
+              if (isDocTarget && styleEl.sheet === null && getNativeCompilerBridge()) {
+                useNativeCspBridge = true;
+                if (styleEl.remove) styleEl.remove();
+                pushAdoptedSheetViaNativeBridge(sheet, sheet._cssText || '', sheet.disabled);
+              }
+
+              var listener = function (nextCss, nextDisabled) {
+                if (useNativeCspBridge) {
+                  pushAdoptedSheetViaNativeBridge(sheet, nextCss, nextDisabled);
+                } else {
+                  styleEl.textContent = nextCss;
+                  styleEl.disabled = Boolean(nextDisabled);
+                }
               };
               if (Array.isArray(sheet._subscribers)) {
                 sheet._subscribers.push(listener);
               }
               ownerList.push({
-                el: styleEl,
+                el: useNativeCspBridge ? null : styleEl,
                 unsub: function () {
                   if (Array.isArray(sheet._subscribers)) {
                     var idx = sheet._subscribers.indexOf(listener);
