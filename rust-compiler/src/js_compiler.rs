@@ -1072,7 +1072,9 @@ pub fn compile_js_for_safari15(
                     Lexer::new(es_syntax, EsVersion::EsNext, StringInput::from(&*fm), None);
                 let mut parser2 = Parser::new_from(lexer2);
                 match parser2.parse_module() {
-                    Ok(module) => Program::Module(module),
+                    // A module-only parse must not send static imports/exports to
+                    // the classic evaluator. The ESM loader owns this source.
+                    Ok(_) => return Ok((src.to_string(), false)),
                     Err(_) => {
                         return Err(format!(
                             "SWC classic script parse error: {:?}",

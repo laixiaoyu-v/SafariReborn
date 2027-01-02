@@ -204,6 +204,21 @@ mod tests {
     }
 
     #[test]
+    fn classic_recovery_never_emits_static_imports_for_script_evaluation() {
+        let src = r#"import { render } from "./view.js"; render(/(?<!-)$/);"#;
+        let url = "https://example.com/app.js";
+        let (_, changed) = js_compiler::compile_js_for_safari15(src, url, false)
+            .expect("module should be skipped by classic recovery");
+        assert!(!changed, "classic evaluator must not receive a module");
+        let (out, changed) = js_compiler::compile_js_for_safari15(src, url, true).unwrap();
+        assert!(changed && out.contains("__slf_import("));
+        let (out, changed) = js_compiler::compile_js_for_safari15(
+            "window.legacy = /(?<!-)$/;", url, false,
+        ).unwrap();
+        assert!(changed && !out.contains("(?<!"));
+    }
+
+    #[test]
     fn classic_script_fast_bailout_when_already_safari15_compatible() {
         let plain = "function add(a, b) { return a?.x ?? b; }";
         let (_out, changed) =

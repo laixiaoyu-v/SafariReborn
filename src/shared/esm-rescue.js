@@ -1500,7 +1500,8 @@
       var transformedBody = transformModernJsModule(rawSource);
       var bodyWithUrl = transformedBody + '\n//# sourceURL=' + moduleKey;
       try {
-        var fn = new AsyncFunction('__slf_import', '__slf_exports', '__slf_meta', bodyWithUrl);
+        // ESM is always strict: sloppy block functions can overwrite lowered import vars.
+        var fn = new AsyncFunction('__slf_import', '__slf_exports', '__slf_meta', "'use strict';\n" + bodyWithUrl);
         return Promise.resolve(fn);
       } catch (evalErr) {
         var bridge = getNativePageEvalBridge();
@@ -1569,7 +1570,7 @@
     }
 
     function rescueSingleClassicScript(scriptUrl) {
-      if (!scriptUrl || rescuedClassicUrls[scriptUrl]) return;
+      if (!scriptUrl || rescuedClassicUrls[scriptUrl] || inFlight[scriptUrl] || finalized[scriptUrl]) return;
       rescuedClassicUrls[scriptUrl] = true;
       replayer.beginRescueWindow();
       fetchScriptText(scriptUrl)
@@ -1923,9 +1924,12 @@
     }
 
     // Automatic SyntaxError / RegExp Lookbehind crash detector for ANY website!
-    function triggerSyntaxRescue(failedUrl) {
+    function triggerSyntaxRescue(failedUrl, isModuleTag) {
       var hasModules = Boolean(doc.querySelector && doc.querySelector('script[type="module"]'));
-      if (hasModules && !rescueActiveMode) {
+      // A late module error can arrive before the queued factory starts, or after
+      // the element was removed. Never send that script to the classic evaluator.
+      if (isModuleTag && !hasModules) return;
+      if (hasModules && (!rescueActiveMode || isModuleTag)) {
         if (doc.readyState === 'loading') {
           doc.addEventListener(
             'DOMContentLoaded',
@@ -1938,6 +1942,12 @@
           processPendingModuleScripts('AutoSyntaxESMRescue');
         }
       } else if (failedUrl && /^https?:/i.test(failedUrl)) {
+        if (hasModules && doc.querySelectorAll) {
+          var entries = doc.querySelectorAll('script[type="module"]');
+          for (var i = 0; i < entries.length; i++) {
+            if (entries[i].src === failedUrl) return;
+          }
+        }
         rescueSingleClassicScript(failedUrl);
       }
     }
@@ -1958,7 +1968,7 @@
             msg.indexOf('Unexpected token') !== -1 ||
             msg.indexOf('Module specifier') !== -1;
           if (!isSyntaxCrash && !isModTagError) return;
-          triggerSyntaxRescue((evt && evt.filename) || (target && target.src) || '');
+          triggerSyntaxRescue((evt && evt.filename) || (target && target.src) || '', isModTagError);
         },
         true
       );

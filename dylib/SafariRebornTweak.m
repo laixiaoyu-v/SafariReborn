@@ -338,7 +338,7 @@ API_AVAILABLE(ios(14.0))
                                                           encoding:NSUTF8StringEncoding];
           NSString *escapedKey = SLFJsonQuoteString(key);
           wrappedFactory = [NSString stringWithFormat:
-                                         @"(window.__SLF_ESM_FN__=window.__SLF_ESM_FN__||{})[%@]=async function(__slf_import,__slf_exports,__slf_meta){\n%@\n//# sourceURL=%@\n};\ntrue;",
+                                         @"(window.__SLF_ESM_FN__=window.__SLF_ESM_FN__||{})[%@]=async function(__slf_import,__slf_exports,__slf_meta){\n'use strict';\n%@\n//# sourceURL=%@\n};\ntrue;",
                                          escapedKey, compiledBody ?: @"", key];
           [SLFCompilerCache() setObject:wrappedFactory
                                  forKey:cacheKey
@@ -558,7 +558,7 @@ API_AVAILABLE(ios(14.0))
   if ([kind isEqualToString:@"esm"] && [key isKindOfClass:[NSString class]]) {
     NSString *escapedKeyLiteral = SLFJsonQuoteString(key);
     jsToEvaluate = [NSString stringWithFormat:
-                                 @"(window.__SLF_ESM_FN__=window.__SLF_ESM_FN__||{})[%@]=async function(__slf_import,__slf_exports,__slf_meta){\n%@\n};\ntrue;",
+                                 @"(window.__SLF_ESM_FN__=window.__SLF_ESM_FN__||{})[%@]=async function(__slf_import,__slf_exports,__slf_meta){\n'use strict';\n%@\n};\ntrue;",
                                  escapedKeyLiteral, code];
   }
 

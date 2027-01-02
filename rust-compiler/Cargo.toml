@@ -1,6 +1,6 @@
 [package]
 name = "safarireborn_compiler"
-version = "3.0.4"
+version = "3.0.5"
 edition = "2021"
 description = "Native ARM64 Safari 15 AST Compiler (SWC + LightningCSS) for SafariReborn Chrome iOS Dylib"
 
