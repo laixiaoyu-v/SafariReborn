@@ -38,7 +38,12 @@
    * so Safari < 16.4 does not throw a fatal `SyntaxError: Invalid regular expression`.
    */
   function sanitizeLookbehindPattern(pattern) {
-    if (typeof pattern !== 'string' || pattern.indexOf('(?<') === -1) return pattern;
+    if (
+      typeof pattern !== 'string' ||
+      (pattern.indexOf('(?<') === -1 && !/\(\?[ims-]+:/.test(pattern))
+    ) {
+      return pattern;
+    }
     var out = '';
     var i = 0;
     var len = pattern.length;
@@ -61,6 +66,18 @@
         inCharClass = false;
         out += ch;
         i++;
+        continue;
+      }
+      if (
+        !inCharClass &&
+        ch === '(' &&
+        pattern[i + 1] === '?' &&
+        /^[ims-]+:/.test(pattern.slice(i + 2, i + 10))
+      ) {
+        // Downgrade ES2025 RegExp inline modifiers `(?i:foo)` -> `(?:foo)`
+        var colonOffset = pattern.indexOf(':', i + 2);
+        out += '(?:';
+        i = colonOffset + 1;
         continue;
       }
       if (
@@ -116,23 +133,27 @@
 
     function SafeRegExp(pattern, flags) {
       var isNew = this instanceof SafeRegExp;
+      var safeFlags =
+        typeof flags === 'string' && flags.indexOf('v') !== -1
+          ? flags.replace(/v/g, 'u')
+          : flags;
       try {
         return isNew
-          ? flags !== undefined
-            ? new NativeRegExp(pattern, flags)
+          ? safeFlags !== undefined
+            ? new NativeRegExp(pattern, safeFlags)
             : new NativeRegExp(pattern)
-          : flags !== undefined
-          ? NativeRegExp(pattern, flags)
+          : safeFlags !== undefined
+          ? NativeRegExp(pattern, safeFlags)
           : NativeRegExp(pattern);
       } catch (err) {
-        if (typeof pattern === 'string' && pattern.indexOf('(?<') !== -1) {
+        if (typeof pattern === 'string' && (pattern.indexOf('(?<') !== -1 || /\(\?[ims-]+:/.test(pattern))) {
           var cleaned = sanitizeLookbehindPattern(pattern);
           return isNew
-            ? flags !== undefined
-              ? new NativeRegExp(cleaned, flags)
+            ? safeFlags !== undefined
+              ? new NativeRegExp(cleaned, safeFlags)
               : new NativeRegExp(cleaned)
-            : flags !== undefined
-            ? NativeRegExp(cleaned, flags)
+            : safeFlags !== undefined
+            ? NativeRegExp(cleaned, safeFlags)
             : NativeRegExp(cleaned);
         }
         throw err;
@@ -598,7 +619,8 @@
   function rewriteSyntaxTokens(src) {
     var hasStaticHint = src.indexOf('static') !== -1;
     var hasLookbehindHint = src.indexOf('(?<') !== -1;
-    if (!hasStaticHint && !hasLookbehindHint) return src;
+    var hasRegexModHint = src.indexOf('(?') !== -1 || /\/[gimsuyd]*v\b/.test(src);
+    if (!hasStaticHint && !hasLookbehindHint && !hasRegexModHint) return src;
 
     var len = src.length;
     var out = [];
@@ -709,13 +731,20 @@
         }
         if (validRegex) {
           var patEnd = i - 1;
+          var flagsStart = i;
           while (i < len && isIdentChar(src[i])) i++;
           var rawPattern = src.slice(regStart + 1, patEnd);
-          if (hasLookbehindHint && rawPattern.indexOf('(?<') !== -1) {
-            var cleanedPat = sanitizeLookbehindPattern(rawPattern);
+          var rawFlags = src.slice(flagsStart, i);
+          var needsPatFix =
+            (hasLookbehindHint && rawPattern.indexOf('(?<') !== -1) ||
+            /\(\?[ims-]+:/.test(rawPattern);
+          var needsFlagFix = rawFlags.indexOf('v') !== -1;
+          if (needsPatFix || needsFlagFix) {
+            var cleanedPat = needsPatFix ? sanitizeLookbehindPattern(rawPattern) : rawPattern;
+            var cleanedFlags = needsFlagFix ? rawFlags.replace(/v/g, 'u') : rawFlags;
             out.push(src.slice(lastFlush, regStart + 1));
-            out.push(cleanedPat || '(?:)');
-            lastFlush = patEnd;
+            out.push((cleanedPat || '(?:)') + '/' + cleanedFlags);
+            lastFlush = i;
           }
           prevSigChar = '/';
           prevWord = '';
@@ -907,8 +936,9 @@
     var deferredGetters = [];
     var out = code;
 
-    // 1. Replace `import.meta.url` / `import.meta`
+    // 1. Replace `import.meta.url` / `import.meta` and strip ES2025 import attributes `with { type: "json" }`
     out = out.replace(/\bimport\.meta\b/g, '__slf_meta');
+    out = out.replace(/(['"][^'"]+['"])\s+(?:with|assert)\s*\{[^}]*\}/g, '$1');
 
     // Run static import/export passes until fixed-point so back-to-back `;import...;import...` all match cleanly
     var replaceUntilStable = function (str, regex, replacer) {
@@ -1340,6 +1370,13 @@
       nextChain[url] = true;
 
       var p = fetchScriptText(url).then(function (rawSource) {
+        if (/\.json(?:[?#]|$)/i.test(url)) {
+          try {
+            exportsObj.default = JSON.parse(rawSource);
+            finalized[url] = exportsObj;
+            return exportsObj;
+          } catch (_) {}
+        }
         var transformed = transformModernJsModule(rawSource);
         var fn = new AsyncFunction(
           '__slf_import',

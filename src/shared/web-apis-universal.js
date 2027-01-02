@@ -478,6 +478,119 @@
     } catch (_) {}
   }
 
+  function installMissingModernWebPlatformApis(g, applied) {
+    // 1. `URLSearchParams.prototype.size` (Safari 17.0+)
+    if (g.URLSearchParams && g.URLSearchParams.prototype && !('size' in g.URLSearchParams.prototype)) {
+      try {
+        Object.defineProperty(g.URLSearchParams.prototype, 'size', {
+          configurable: true,
+          get: function () {
+            var count = 0;
+            this.forEach(function () { count++; });
+            return count;
+          }
+        });
+        applied.push('URLSearchParams.size');
+      } catch (_) {}
+    }
+
+    // 2. `Response.json(data, init)` static method (Safari 16.4+)
+    if (g.Response && typeof g.Response.json !== 'function') {
+      try {
+        Object.defineProperty(g.Response, 'json', {
+          configurable: true,
+          writable: true,
+          value: function json(data, init) {
+            var opts = Object.assign({}, init || {});
+            var headers = new g.Headers(opts.headers || {});
+            if (!headers.has('content-type')) {
+              headers.set('content-type', 'application/json');
+            }
+            opts.headers = headers;
+            return new g.Response(JSON.stringify(data), opts);
+          }
+        });
+        applied.push('Response.json');
+      } catch (_) {}
+    }
+
+    // 3. `.bytes()` on `Blob`, `Response`, and `Request` (Safari 18.0+)
+    var installBytesMethod = function (Ctor) {
+      if (Ctor && Ctor.prototype && typeof Ctor.prototype.bytes !== 'function' && typeof Ctor.prototype.arrayBuffer === 'function') {
+        try {
+          Object.defineProperty(Ctor.prototype, 'bytes', {
+            configurable: true,
+            writable: true,
+            value: function bytes() {
+              return this.arrayBuffer().then(function (buf) {
+                return new g.Uint8Array(buf);
+              });
+            }
+          });
+        } catch (_) {}
+      }
+    };
+    installBytesMethod(g.Blob);
+    installBytesMethod(g.Response);
+    installBytesMethod(g.Request);
+
+    // 4. `AbortSignal.prototype.throwIfAborted()` (Safari 16.0+)
+    if (g.AbortSignal && g.AbortSignal.prototype && typeof g.AbortSignal.prototype.throwIfAborted !== 'function') {
+      try {
+        Object.defineProperty(g.AbortSignal.prototype, 'throwIfAborted', {
+          configurable: true,
+          writable: true,
+          value: function throwIfAborted() {
+            if (this.aborted) {
+              throw this.reason !== undefined ? this.reason : new g.Error('Aborted');
+            }
+          }
+        });
+        applied.push('AbortSignal.throwIfAborted');
+      } catch (_) {}
+    }
+
+    // 5. `document.startViewTransition(callback)` graceful fallback (Safari 18.0+)
+    var doc = g.document;
+    if (doc && typeof doc.startViewTransition !== 'function') {
+      try {
+        doc.startViewTransition = function startViewTransition(updateCb) {
+          var donePromise = Promise.resolve().then(function () {
+            if (typeof updateCb === 'function') return updateCb();
+          });
+          return {
+            ready: donePromise,
+            updateCallbackDone: donePromise,
+            finished: donePromise,
+            skipTransition: function () {}
+          };
+        };
+        applied.push('ViewTransitionFallback');
+      } catch (_) {}
+    }
+
+    // 6. `Document.parseHTMLUnsafe` / `Element.prototype.setHTMLUnsafe` (Safari 17.4+)
+    if (g.Document && typeof g.Document.parseHTMLUnsafe !== 'function' && typeof g.DOMParser === 'function') {
+      try {
+        g.Document.parseHTMLUnsafe = function parseHTMLUnsafe(html) {
+          return new g.DOMParser().parseFromString(String(html), 'text/html');
+        };
+      } catch (_) {}
+    }
+    var ElProto = g.Element && g.Element.prototype;
+    if (ElProto && typeof ElProto.setHTMLUnsafe !== 'function') {
+      try {
+        Object.defineProperty(ElProto, 'setHTMLUnsafe', {
+          configurable: true,
+          writable: true,
+          value: function setHTMLUnsafe(html) {
+            this.innerHTML = String(html);
+          }
+        });
+      } catch (_) {}
+    }
+  }
+
   function installUniversalWebApis(g, options, transformCssFn, applied) {
     var list = applied || [];
     var opts = options || {};
@@ -491,6 +604,7 @@
     }
     if (opts.fixJs !== false) {
       installIos15PasskeyCapabilityFix(g, list);
+      installMissingModernWebPlatformApis(g, list);
       installStreamingAsyncIterator(g, list);
       installSchedulerAndLocks(g, list);
       installScreenOrientationAndInternals(g, list);

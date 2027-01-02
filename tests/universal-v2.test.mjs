@@ -87,6 +87,21 @@ test('Universal CSS compiler: prevents unsupported :user-invalid / :state() sele
   assert.doesNotMatch(safe, /:user-invalid/);
   assert.doesNotMatch(safe, /:state\(/);
   assert.match(safe, /-webkit-fill-available/);
+
+  // `@scope`, `@media (scripting: enabled)`, relative color syntax, and `linear-gradient(in oklch, ...)`
+  const modernCss = `
+    @scope (.card) to (.slot) { .title { color: rgb(from #2350ff r g b / 0.5); } }
+    @media (scripting: enabled) { .js-only { background: linear-gradient(in oklch longer hue, red, blue); } }
+  `;
+  const downgraded = cssUni.protectModernPseudoSelectors(
+    cssUni.downgradeModernColors(modernCss, false, false, false, false)
+  );
+  assert.doesNotMatch(downgraded, /@scope\b/);
+  assert.doesNotMatch(downgraded, /scripting\s*:/);
+  assert.doesNotMatch(downgraded, /rgb\(\s*from\b/);
+  assert.doesNotMatch(downgraded, /\bin\s+oklch\b/);
+  assert.match(downgraded, /rgba\(35,\s*80,\s*255,\s*0\.5\)/);
+  assert.match(downgraded, /linear-gradient\(\s*red,\s*blue\)/);
 });
 
 test('Universal Web APIs: polyfills Constructable Stylesheets, ReadableStream async iteration, scheduler, locks, and ServiceWorker bypass', async () => {
@@ -191,4 +206,47 @@ test('Universal Web APIs: polyfills Constructable Stylesheets, ReadableStream as
   assert.equal(await ios15AuthGlobal.PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable(), false);
   assert.equal(await ios15AuthGlobal.PublicKeyCredential.isConditionalMediationAvailable(), false);
   assert.ok(authApplied.includes('PasskeyFallback(iOS15)'));
+
+  // 7. Safari 16-18 Web Platform APIs: URLSearchParams.size, Response.json, Blob.bytes, AbortSignal.throwIfAborted, startViewTransition
+  class FakeURLSearchParams {
+    constructor(init) { this._items = init === 'a=1&b=2' ? [['a','1'],['b','2']] : []; }
+    forEach(cb) { this._items.forEach(([k, v]) => cb(v, k)); }
+  }
+  class FakeHeaders {
+    constructor() { this._m = new Map(); }
+    has(k) { return this._m.has(k.toLowerCase()); }
+    set(k, v) { this._m.set(k.toLowerCase(), v); }
+  }
+  class FakeResponse {
+    constructor(body, init) { this.body = body; this.init = init; }
+  }
+  class FakeBlob {
+    constructor(buf) { this._buf = buf; }
+    async arrayBuffer() { return this._buf; }
+  }
+  class FakeAbortSignal {
+    constructor(aborted, reason) { this.aborted = aborted; this.reason = reason; }
+  }
+  const webPlatformGlobal = {
+    Error,
+    Uint8Array,
+    URLSearchParams: FakeURLSearchParams,
+    Headers: FakeHeaders,
+    Response: FakeResponse,
+    Blob: FakeBlob,
+    AbortSignal: FakeAbortSignal,
+    document: { addEventListener() {} }
+  };
+  const wpApplied = [];
+  webApis.installUniversalWebApis(webPlatformGlobal, { enabled: true, fixJs: true, fixCss: false }, null, wpApplied);
+  assert.equal(new FakeURLSearchParams('a=1&b=2').size, 2);
+  const jsonRes = FakeResponse.json({ hello: 'world' });
+  assert.equal(jsonRes.body, '{"hello":"world"}');
+  const blobBytes = await new FakeBlob(new Uint8Array([1, 2, 3]).buffer).bytes();
+  assert.deepEqual(Array.from(blobBytes), [1, 2, 3]);
+  assert.throws(() => new FakeAbortSignal(true, new Error('cancelled')).throwIfAborted(), /cancelled/);
+  let vtRan = false;
+  const vt = webPlatformGlobal.document.startViewTransition(() => { vtRan = true; });
+  await vt.finished;
+  assert.equal(vtRan, true);
 });

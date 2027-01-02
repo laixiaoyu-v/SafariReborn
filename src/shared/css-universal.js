@@ -347,17 +347,60 @@
     });
   }
 
+  /**
+   * Resolves CSS Relative Color Syntax (Safari 16.4+), e.g.
+   * `rgb(from #2350ff r g b / 0.2)` or `oklch(from var(--accent) l c h / 50%)`
+   */
+  function downgradeRelativeColors(cssText, varMap) {
+    if (cssText.indexOf('(from ') === -1 && cssText.indexOf('( from ') === -1) return cssText;
+    var out = cssText;
+    var fns = ['rgb', 'rgba', 'oklch', 'oklab'];
+    for (var f = 0; f < fns.length; f++) {
+      var fnName = fns[f];
+      if (out.indexOf(fnName + '(') === -1) continue;
+      out = replaceBalancedCall(out, fnName, function (innerArgs, fullCall) {
+        var m = innerArgs.match(/^\s*from\s+(\S+)\s+([\s\S]+)$/i);
+        if (!m) return fullCall;
+        var baseTuple = parseAnyStaticColor(m[1], varMap, 0);
+        if (!baseTuple) return fullCall;
+        var slashParts = m[2].split('/');
+        var alpha = slashParts.length > 1 ? parseAlphaToken(slashParts[1]) : baseTuple[3];
+        return formatRgbaTuple([baseTuple[0], baseTuple[1], baseTuple[2], alpha]);
+      });
+    }
+    return out;
+  }
+
+  /**
+   * Strips CSS Color 4 gradient interpolation color spaces (`linear-gradient(in oklch, ...)`, Safari 16.2+)
+   * so gradients render normally instead of being dropped entirely on iOS 15.7.
+   */
+  function downgradeModernGradients(cssText) {
+    if (cssText.indexOf('gradient(') === -1) return cssText;
+    return cssText.replace(
+      /(\b(?:linear|radial|conic)-gradient\(\s*(?:[^,()]*?\s+)?)in\s+(?:oklch|oklab|srgb(?:-linear)?|hsl|hwb|lab|lch)(?:\s+(?:shorter|longer|increasing|decreasing)\s+hue)?\s*,/gi,
+      '$1'
+    );
+  }
+
   function downgradeModernColors(cssText, supportsColorMix, supportsOklch, supportsLightDark, isDarkMode) {
     var out = cssText;
     if (!supportsLightDark && out.indexOf('light-dark(') !== -1) {
       out = downgradeLightDark(out, Boolean(isDarkMode));
     }
+    if (!supportsColorMix) {
+      out = downgradeModernGradients(out);
+    }
 
     var hasMix = !supportsColorMix && out.indexOf('color-mix(') !== -1;
     var hasOklch = out.indexOf('oklch(') !== -1 || out.indexOf('oklab(') !== -1;
-    if (!hasMix && !(hasOklch && !supportsOklch)) return out;
+    var hasRel = out.indexOf('(from ') !== -1;
+    if (!hasMix && !hasRel && !(hasOklch && !supportsOklch)) return out;
 
-    var varMap = hasMix ? collectCustomColorVariables(out) : null;
+    var varMap = (hasMix || hasRel) ? collectCustomColorVariables(out) : null;
+    if (hasRel && !supportsColorMix) {
+      out = downgradeRelativeColors(out, varMap);
+    }
 
     if (hasMix) {
       // Resolve nested color-mix calls inside-out (up to 2 passes)
@@ -615,6 +658,14 @@
     }
     if (out.indexOf(':state(') !== -1) {
       out = out.replace(/:state\(([^)]+)\)/g, '[data-slf-state="$1"]');
+    }
+    // `@scope (.root) { ... }` (Safari 17.4+) -> `@media all { ... }` so inner rules still apply
+    if (out.indexOf('@scope') !== -1) {
+      out = out.replace(/@scope(?:\s+[^{]+)?\s*\{/g, '@media all {');
+    }
+    // `@media (scripting: enabled)` (Safari 17.0+) -> `@media all`
+    if (out.indexOf('scripting:') !== -1 || out.indexOf('scripting :') !== -1) {
+      out = out.replace(/\(\s*scripting\s*:\s*enabled\s*\)/gi, 'all');
     }
     // `width: stretch` / `min-width: stretch` -> `-webkit-fill-available`
     if (out.indexOf('stretch') !== -1) {

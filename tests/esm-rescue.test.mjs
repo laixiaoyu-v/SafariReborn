@@ -311,4 +311,27 @@ test('Classic script lookbehind SyntaxError rescue (hoody.com pattern): transpil
   assert.deepEqual(Array.from(vm.runInContext('hoodySplitTokens', fakeCtx)), ['a', '.', 'b', '/', 'c']);
 });
 
+test('ES2024/2025 syntax transpiler: downgrades RegExp /v flag, inline (?i:...) modifiers, and JSON import attributes', async () => {
+  const modernModule = `
+    import pkg from "./manifest.json" with { type: "json" };
+    const reV = /[a-z]/v;
+    const reMod = /(?i:hello)/;
+    export const out = { pkgName: pkg.name, okV: reV.test("x"), okMod: reMod.test("hello") };
+  `;
+  const transformed = rescue.transformModernJsModule(modernModule);
+  assert.doesNotMatch(transformed, /\bwith\s*\{/);
+  assert.doesNotMatch(transformed, /\/\[a-z\]\/v/);
+  assert.doesNotMatch(transformed, /\(\?i:/);
+
+  const AsyncFn = Object.getPrototypeOf(async function () {}).constructor;
+  const fn = new AsyncFn('__slf_import', '__slf_exports', '__slf_meta', transformed);
+  const exportsObj = {};
+  await fn(
+    async () => ({ default: { name: 'app-v2' } }),
+    exportsObj,
+    { url: 'https://example.com/app.js' }
+  );
+  assert.deepEqual(exportsObj.out, { pkgName: 'app-v2', okV: true, okMod: true });
+});
+
 
