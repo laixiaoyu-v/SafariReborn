@@ -52,8 +52,10 @@ function buildDylibPayloads() {
     .readFileSync(path.join(rootDir, 'src/ui/panel-ui.js'), 'utf8')
     .trim();
 
-  // 1. Page World Script (`WKContentWorld.pageWorld` at `AtDocumentStart`, all frames)
-  const pageWorldScript = `/*__SLF_PAGE_V21__*/(function () {
+  // 1. Unified Page World Script (`WKContentWorld.pageWorld` at `AtDocumentStart`, all frames)
+  // Uses `__safariRebornPageEval` Objective-C `evaluateJavaScript:inContentWorld:pageWorld` bridge whenever
+  // a strict-CSP site blocks `AsyncFunction` / `eval`, so 100% of rescued modules & scripts run natively in `pageWorld`!
+  const pageWorldScript = `/*__SLF_PAGE_V25__*/(function () {
   'use strict';
   if (window.__SAFARI_REBORN_DYLIB_PAGE__) return;
   window.__SAFARI_REBORN_DYLIB_PAGE__ = true;
@@ -86,7 +88,6 @@ function buildDylibPayloads() {
     }
   } catch (_) {}
 
-  // Load industrial core-js-bundle (400+ ES2015-ES2025/ESNext polyfills) synchronously before any page script!
   var coreJsLoaded = false;
   if (siteCfg.enabled && siteCfg.fixJs !== false) {
     try {
@@ -97,19 +98,19 @@ ${coreJsMinified}
 
   window.__SAFARI_LEGACY_FIX_AUTO_RUN__ = false;
 
-  // --- Universal CSS Compiler (color-mix, oklch, CSS Nesting, selector protection) ---
+  // --- Universal CSS Compiler ---
 ${cssUniversalCode}
 
-  // --- Universal AVIF Image Compatibility (CDN -> WebP + WASM Software Decode) ---
+  // --- Universal AVIF Image Compatibility ---
 ${avifUniversalCode}
 
-  // --- Universal Modern Web & DOM APIs (Constructable Stylesheets, ReadableStream asyncIterator, scheduler, locks, screen.orientation) ---
+  // --- Universal Modern Web & DOM APIs ---
 ${webApisUniversalCode}
 
   // --- Core Polyfills & External CSS Media-Range Compiler ---
 ${coreCode}
 
-  // --- Universal JS Syntax Auto-Rescue, Interactive DOM Polyfills & SafeRegExp ---
+  // --- Universal JS Syntax & ESM Auto-Rescue (Direct pageWorld execution via Native C++ PageEval bridge!) ---
 ${esmRescueCode}
 
   // --- Shadow DOM Control Panel & Floating Gear ---
@@ -137,91 +138,7 @@ ${panelCode}
   }
 
   if (siteCfg.enabled && siteCfg.fixJs !== false && window.__SafariRebornEsmRescue__) {
-    window.__SafariRebornEsmRescue__.installSafeRegExpWrapper(window);
-    window.__SafariRebornEsmRescue__.installInteractiveDomPolyfills(window, report.applied);
-
-    // Track syntax errors & failed <script type="module"> tags in pageWorld and wake isolatedWorld immediately!
-    window.addEventListener(
-      'error',
-      function (evt) {
-        var msg = String((evt && evt.message) || '');
-        var target = evt && evt.target;
-        var isModTagError =
-          target &&
-          target.tagName === 'SCRIPT' &&
-          String(target.type || '').toLowerCase() === 'module';
-        var isSyntax =
-          msg.indexOf('SyntaxError') !== -1 ||
-          msg.indexOf('Invalid regular expression') !== -1 ||
-          msg.indexOf('Unexpected token') !== -1 ||
-          msg.indexOf('Module specifier') !== -1;
-
-        if (isSyntax || isModTagError) {
-          var srcUrl = (evt && evt.filename) || (target && target.src) || '1';
-          if (document.documentElement) {
-            document.documentElement.setAttribute('data-slf-syntax-crash', srcUrl);
-          }
-          try {
-            document.dispatchEvent(
-              new CustomEvent('__SafariRebornSyntaxCrash__', {
-                detail: JSON.stringify({ url: srcUrl, isModTagError: Boolean(isModTagError) })
-              })
-            );
-          } catch (_) {}
-        }
-      },
-      true
-    );
-
-    document.addEventListener('__SafariRebornIsolatedClearErrors__', function (evt) {
-      try {
-        var payload = JSON.parse((evt && evt.detail) || '{}');
-        var url = payload.url || '*';
-        if (report && Array.isArray(report.errors)) {
-          report.errors = report.errors.filter(function (e) {
-            if (!e || e.type !== 'Syntax/RegExp') return true;
-            if (url === '*') return false;
-            return e.source !== url;
-          });
-          document.dispatchEvent(new CustomEvent('__SafariLegacyFixPing__'));
-        }
-      } catch (_) {}
-    });
-
-    document.addEventListener('__SafariRebornIsolatedReport__', function (evt) {
-      try {
-        var iso = JSON.parse((evt && evt.detail) || '{}');
-        if (Array.isArray(iso.applied)) {
-          for (var i = 0; i < iso.applied.length; i++) {
-            if (report.applied.indexOf(iso.applied[i]) === -1) {
-              report.applied.push(iso.applied[i]);
-            }
-          }
-        }
-        if (Array.isArray(iso.errors)) {
-          for (var j = 0; j < iso.errors.length; j++) {
-            report.errors.push(iso.errors[j]);
-          }
-        }
-      } catch (_) {}
-    });
-
-    var tryPageWorldRescue = function () {
-      try {
-        // eslint-disable-next-line no-new-func
-        new Function('return 1')();
-        if (document.documentElement) {
-          document.documentElement.setAttribute('data-slf-esm-owner', 'page');
-        }
-        window.__SafariRebornEsmRescue__.bootEsmRescueIfNeeded(window, report, siteCfg);
-      } catch (_) {}
-    };
-
-    if (document.readyState === 'loading') {
-      document.addEventListener('DOMContentLoaded', tryPageWorldRescue, true);
-    } else {
-      tryPageWorldRescue();
-    }
+    window.__SafariRebornEsmRescue__.bootEsmRescueIfNeeded(window, report, siteCfg);
   }
 
   if (isTopFrame && window.__SafariRebornPanelFactory__) {
@@ -234,126 +151,16 @@ ${panelCode}
   }
 })();`;
 
-  // 2. Isolated WKContentWorld Script (`SafariRebornIsolated` at `AtDocumentStart`, main frame)
-  const isolatedWorldScript = `/*__SLF_ISO_V21__*/(function () {
+  // 2. Ultra-Lightweight Isolated World Worker (15 KB! Dedicated solely to lazy WASM AVIF software decoding!)
+  const isolatedWorldScript = `/*__SLF_ISO_V25__*/(function () {
   'use strict';
   if (window.__SAFARI_REBORN_DYLIB_ISOLATED__) return;
   window.__SAFARI_REBORN_DYLIB_ISOLATED__ = true;
 
-  var SITE_STORE_NAME = '__safari_reborn_cfg_v1__';
-  var siteCfg = { enabled: true, fixJs: true, forceTranspile: false };
-  try {
-    var saved = window.localStorage.getItem(SITE_STORE_NAME);
-    if (saved) {
-      var parsed = JSON.parse(saved);
-      if (parsed.enabled === false) return;
-      siteCfg.fixJs = parsed.fixJs !== false;
-      siteCfg.forceTranspile = parsed.forceTranspile === true;
-    }
-  } catch (_) {}
-
-  window.__SAFARI_LEGACY_FIX_AUTO_RUN__ = false;
-
-  try {
-${coreJsMinified}
-  } catch (_) {}
-
-${cssUniversalCode}
-
 ${avifUniversalCode}
 
-${webApisUniversalCode}
-
-${coreCode}
-
-${esmRescueCode}
-
-  // Always activate the lazy on-demand WASM AVIF software decoder listener in isolated world (0 KB cost until requested!)
   if (window.__SafariRebornAvif__) {
     window.__SafariRebornAvif__.installIsolatedWorldAvifDecoder(window);
-  }
-
-  function maybeBootIsolatedEsmRescue() {
-    if (!siteCfg.fixJs) return;
-    var root = document.documentElement;
-    if (root && root.getAttribute('data-slf-esm-owner') === 'page') {
-      return;
-    }
-    var hadSyntaxCrash = Boolean(root && root.getAttribute('data-slf-syntax-crash'));
-    if (root) {
-      root.setAttribute('data-slf-esm-owner', 'isolated');
-    }
-
-    var isoReport = { installed: true, applied: [], errors: [] };
-    if (window.__SafariLegacyFixFactory__) {
-      window.__SafariLegacyFixFactory__.installLegacyFixes(window, {
-        enabled: true,
-        fixJs: true,
-        fixCss: false,
-        fixViewportAndKeyboard: false
-      });
-    }
-    if (window.__SafariRebornWebApis__ && window.__SafariLegacyFixFactory__) {
-      var caps = window.__SafariLegacyFixFactory__.detectCssCapabilities(window);
-      window.__SafariRebornWebApis__.installUniversalWebApis(
-        window,
-        { enabled: true, fixJs: true, fixCss: true },
-        function (c) { return window.__SafariLegacyFixFactory__.transformCssForLegacyWebKit(c, caps); },
-        isoReport.applied
-      );
-    }
-
-    if (window.__SafariRebornEsmRescue__) {
-      // Forward any console.error / React ErrorBoundary errors in isolatedWorld to pageWorld panel!
-      if (window.console && typeof window.console.error === 'function' && !window.console.error.__slfIsoWrapped) {
-        var origIsoErr = window.console.error.bind(window.console);
-        var wrappedIsoErr = function error() {
-          try {
-            var parts = [];
-            var hasErr = false;
-            for (var i = 0; i < arguments.length; i++) {
-              var a = arguments[i];
-              if (a && a instanceof Error) {
-                hasErr = true;
-                parts.push((a.name || 'Error') + ': ' + (a.message || '') + (a.stack ? ' @ ' + String(a.stack).split('\\n')[1] : ''));
-              } else if (typeof a === 'string') {
-                parts.push(a);
-              }
-            }
-            var msg = parts.join(' ').trim();
-            if (hasErr || msg.indexOf('hub:') !== -1) {
-              isoReport.errors.push({ type: 'IsolatedConsoleError', message: msg.slice(0, 260), source: '', line: 0 });
-              document.dispatchEvent(new CustomEvent('__SafariRebornIsolatedReport__', { detail: JSON.stringify(isoReport) }));
-              document.dispatchEvent(new CustomEvent('__SafariLegacyFixPing__'));
-            }
-          } catch (_) {}
-          return origIsoErr.apply(window.console, arguments);
-        };
-        wrappedIsoErr.__slfIsoWrapped = true;
-        try { window.console.error = wrappedIsoErr; } catch (_) {}
-      }
-
-      // Always install isolatedWorld rescue so late async module SyntaxErrors (after DOMContentLoaded) are caught too!
-      var effectiveOpts = {
-        forceTranspile: Boolean(siteCfg.forceTranspile || hadSyntaxCrash)
-      };
-      window.__SafariRebornEsmRescue__.bootEsmRescueIfNeeded(window, isoReport, effectiveOpts);
-    }
-
-    try {
-      document.dispatchEvent(
-        new CustomEvent('__SafariRebornIsolatedReport__', {
-          detail: JSON.stringify(isoReport)
-        })
-      );
-    } catch (_) {}
-  }
-
-  if (document.readyState === 'loading') {
-    // Bubble phase (false) so it always runs right after pageWorld's capture-phase (true) probe!
-    document.addEventListener('DOMContentLoaded', maybeBootIsolatedEsmRescue, false);
-  } else {
-    maybeBootIsolatedEsmRescue();
   }
 })();`;
 
@@ -392,9 +199,7 @@ static const unsigned long kSafariRebornAvifWasmRawLen = ${rawAvifWasm.length}UL
       1
     )} KB, isolated=${(isolatedWorldScript.length / 1024).toFixed(
       1
-    )} KB, avifWasmZlib=${(compressedAvifWasm.length / 1024).toFixed(1)} KB from ${(
-      rawAvifWasm.length / 1024
-    ).toFixed(1)} KB)`
+    )} KB, avifWasmZlib=${(compressedAvifWasm.length / 1024).toFixed(1)} KB)`
   );
 }
 

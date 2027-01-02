@@ -1,14 +1,15 @@
 /**
- * SafariReborn.dylib v2.1 — Universal TrollFools Tweak for Chrome iOS (com.google.chrome.ios & WKWebView browsers on iOS 15)
+ * SafariReborn.dylib v2.5 — Universal TrollFools Tweak for Chrome iOS (com.google.chrome.ios & WKWebView browsers on iOS 15)
  *
  * Pure Objective-C Runtime Swizzling (Zero CydiaSubstrate / ElleKit dependency — 100% stock non-jailbroken TrollStore + TrollFools ready!)
  *
- * Includes:
- * - Full `core-js-bundle` (ES2015-ES2025+)
- * - Universal AVIF Image Compatibility (0ms Smart CDN -> WebP rewrite + lazy zlib-compressed `libavif` WebAssembly software decoder!)
- * - Constructable Stylesheets, ReadableStream async iteration, Popover API, checkVisibility, requestSubmit, scheduler, locks
- * - Universal CSS downgrade compiler (`@media` ranges, `@container`, `color-mix`, `oklch`, CSS Nesting)
- * - Automatic JS syntax / ES module transpiler across all opened tabs
+ * Architecture highlights (v2.5):
+ * 1. Native `pageWorld` C++ Script Evaluator (`__safariRebornPageEval` via `-[WKWebView evaluateJavaScript:inFrame:inContentWorld:pageWorld]`):
+ *    Executes transpiled ES Modules (`importmap`, `class static {}`, lookbehind regexes, `/v` regexes) and classic scripts
+ *    DIRECTLY inside `WKContentWorld.pageWorld` via WebKit C++ `JSExecState::profiledEvaluate` — 100% bypassing `script-src` and
+ *    `'unsafe-eval'` CSP without any split-window isolated-world side effects!
+ * 2. Lightweight `SafariRebornIsolated` world (12 KB) dedicated solely to on-demand zlib-compressed `libavif` WebAssembly decoding
+ *    and CORS-bypassing `NSURLSession` image byte fetching (`__safariRebornAvif`).
  */
 
 #import <Foundation/Foundation.h>
@@ -20,10 +21,11 @@
 
 #include "generated/SafariRebornPayload.h"
 
-static const void *kSLFAvifBridgeInstalledKey = &kSLFAvifBridgeInstalledKey;
+static const void *kSLFBridgesInstalledKey = &kSLFBridgesInstalledKey;
 static NSString *const kSLFAvifHandlerName = @"__safariRebornAvif";
-static NSString *const kSLFPageMarkerPrefix = @"/*__SLF_PAGE_V21__*/";
-static NSString *const kSLFIsoMarkerPrefix = @"/*__SLF_ISO_V21__*/";
+static NSString *const kSLFPageEvalHandlerName = @"__safariRebornPageEval";
+static NSString *const kSLFPageMarkerPrefix = @"/*__SLF_PAGE_V25__*/";
+static NSString *const kSLFIsoMarkerPrefix = @"/*__SLF_ISO_V25__*/";
 
 static WKContentWorld *SLFIsolatedContentWorld(void) API_AVAILABLE(ios(14.0)) {
   static WKContentWorld *sWorld = nil;
@@ -114,6 +116,70 @@ static WKUserScript *SLFSharedIsolatedUserScript(void) {
   return sIsoScript;
 }
 
+#pragma mark - Native pageWorld C++ Script Evaluator (Bypasses 'unsafe-eval' & script-src CSP in Main World!)
+
+API_AVAILABLE(ios(14.0))
+@interface SLFPageEvalBridgeHandler : NSObject <WKScriptMessageHandlerWithReply>
++ (instancetype)sharedHandler;
+@end
+
+@implementation SLFPageEvalBridgeHandler
+
++ (instancetype)sharedHandler {
+  static SLFPageEvalBridgeHandler *sHandler = nil;
+  static dispatch_once_t onceToken;
+  dispatch_once(&onceToken, ^{
+    sHandler = [[SLFPageEvalBridgeHandler alloc] init];
+  });
+  return sHandler;
+}
+
+- (void)userContentController:(WKUserContentController *)userContentController
+      didReceiveScriptMessage:(WKScriptMessage *)message
+                 replyHandler:(void (^)(id _Nullable, NSString *_Nullable))replyHandler {
+  WKWebView *wv = message.webView;
+  if (!wv || ![message.body isKindOfClass:[NSDictionary class]]) {
+    replyHandler(nil, @"Invalid PageEval request");
+    return;
+  }
+
+  NSDictionary *req = (NSDictionary *)message.body;
+  NSString *kind = req[@"kind"];
+  NSString *code = req[@"code"];
+  NSString *key = req[@"key"];
+  if (![code isKindOfClass:[NSString class]] || code.length == 0) {
+    replyHandler(@YES, nil);
+    return;
+  }
+
+  NSString *jsToEvaluate = code;
+  if ([kind isEqualToString:@"esm"] && [key isKindOfClass:[NSString class]]) {
+    NSData *keyData = [NSJSONSerialization dataWithJSONObject:@[ key ] options:0 error:nil];
+    NSString *keyArrJson = keyData ? [[NSString alloc] initWithData:keyData encoding:NSUTF8StringEncoding] : @"[\"\"]";
+    // Extract `"escapedKey"` from `["escapedKey"]`
+    NSString *escapedKeyLiteral = (keyArrJson.length >= 2)
+                                      ? [keyArrJson substringWithRange:NSMakeRange(1, keyArrJson.length - 2)]
+                                      : @"\"\"";
+    jsToEvaluate = [NSString stringWithFormat:
+                                 @"(window.__SLF_ESM_FN__=window.__SLF_ESM_FN__||{})[%@]=async function(__slf_import,__slf_exports,__slf_meta){\n%@\n};\ntrue;",
+                                 escapedKeyLiteral, code];
+  }
+
+  [wv evaluateJavaScript:jsToEvaluate
+                 inFrame:message.frameInfo
+          inContentWorld:[WKContentWorld pageWorld]
+       completionHandler:^(id _Nullable result, NSError *_Nullable error) {
+         if (error) {
+           NSString *errMsg = error.userInfo[@"WKJavaScriptExceptionMessage"] ?: error.localizedDescription ?: @"PageEval exception";
+           replyHandler(nil, errMsg);
+         } else {
+           replyHandler(@YES, nil);
+         }
+       }];
+}
+
+@end
+
 #pragma mark - Lazy AVIF WASM & Cross-Origin Image Byte Provider (Isolated World Only)
 
 API_AVAILABLE(ios(14.0))
@@ -196,7 +262,7 @@ API_AVAILABLE(ios(14.0))
 
 @end
 
-#pragma mark - Idempotent UserScript Installer
+#pragma mark - Idempotent UserScript & Bridge Installer
 
 static id (*orig_uccInit)(id, SEL) = NULL;
 static void (*orig_addUserScript)(id, SEL, WKUserScript *) = NULL;
@@ -239,9 +305,16 @@ static void SLFEnsureScriptsInstalledOnController(WKUserContentController *contr
     }
 
     if (@available(iOS 14.0, *)) {
-      NSNumber *bridgeAdded = objc_getAssociatedObject(controller, kSLFAvifBridgeInstalledKey);
-      if (![bridgeAdded boolValue]) {
-        objc_setAssociatedObject(controller, kSLFAvifBridgeInstalledKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+      NSNumber *bridgesAdded = objc_getAssociatedObject(controller, kSLFBridgesInstalledKey);
+      if (![bridgesAdded boolValue]) {
+        objc_setAssociatedObject(controller, kSLFBridgesInstalledKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+
+        [controller removeScriptMessageHandlerForName:kSLFPageEvalHandlerName
+                                         contentWorld:[WKContentWorld pageWorld]];
+        [controller addScriptMessageHandlerWithReply:[SLFPageEvalBridgeHandler sharedHandler]
+                                        contentWorld:[WKContentWorld pageWorld]
+                                                name:kSLFPageEvalHandlerName];
+
         [controller removeScriptMessageHandlerForName:kSLFAvifHandlerName
                                          contentWorld:SLFIsolatedContentWorld()];
         [controller addScriptMessageHandlerWithReply:[SLFAvifBridgeHandler sharedHandler]
@@ -268,7 +341,7 @@ static void slf_removeAllUserScripts(id self, SEL _cmd) {
   if (orig_removeAllUserScripts) {
     orig_removeAllUserScripts(self, _cmd);
   }
-  objc_setAssociatedObject(self, kSLFAvifBridgeInstalledKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+  objc_setAssociatedObject(self, kSLFBridgesInstalledKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
   SLFEnsureScriptsInstalledOnController((WKUserContentController *)self);
 }
 
@@ -323,7 +396,7 @@ __attribute__((constructor))
 static void SafariRebornDylibInit(void) {
   @autoreleasepool {
     NSString *bundleId = [[NSBundle mainBundle] bundleIdentifier] ?: @"unknown";
-    os_log_info(OS_LOG_DEFAULT, "[SafariReborn.dylib v2.1] Injected into %{public}@ (iOS %{public}@)",
+    os_log_info(OS_LOG_DEFAULT, "[SafariReborn.dylib v2.5] Injected into %{public}@ (iOS %{public}@)",
                 bundleId, [[UIDevice currentDevice] systemVersion]);
 
     Class uccClass = [WKUserContentController class];

@@ -209,11 +209,9 @@
     }
 
     // 1b. Isolated-world Web Components (`customElements.define`) fallback!
-    // In WebKit isolated content-script worlds (such as `Userscripts` CSP fallback on GitHub),
-    // native `customElements.define` either throws or cannot upgrade main-world DOM elements.
-    // Whenever native `customElements.define` fails or leaves existing `<tag-name>` un-upgraded,
-    // we prototype-upgrade existing & future matching DOM nodes and invoke `connectedCallback()`!
-    if (g.customElements && g.document) {
+    // ONLY activate in isolated worlds (`g.__SAFARI_REBORN_DYLIB_ISOLATED__ === true`) — in `pageWorld`,
+    // WebKit C++'s native `CustomElementRegistry` and `HTMLElement` already work 100% natively!
+    if (g.__SAFARI_REBORN_DYLIB_ISOLATED__ && g.customElements && g.document) {
       var ce = g.customElements;
       if (!ce.__slfPatched) {
         ce.__slfPatched = true;
@@ -1308,18 +1306,77 @@
       }
     }
 
-    function executeGlobalClassicCode(rawSource, scriptUrl) {
+    function getNativePageEvalBridge() {
+      return (
+        g.webkit &&
+        g.webkit.messageHandlers &&
+        g.webkit.messageHandlers.__safariRebornPageEval
+      );
+    }
+
+    /**
+     * Compiles a transpiled ES module body into an async function `(__slf_import, __slf_exports, __slf_meta) => Promise`
+     * directly inside `pageWorld`:
+     * 1. Fast path: `new AsyncFunction(...)` when page CSP permits `'unsafe-eval'`.
+     * 2. Strict-CSP path: Native Objective-C `-[WKWebView evaluateJavaScript:inFrame:inContentWorld:pageWorld]` via `__safariRebornPageEval`,
+     *    which runs `JSExecState::profiledEvaluate` in C++ and bypasses `'unsafe-eval'` & `script-src` CSP completely!
+     */
+    function compileModuleFunction(moduleKey, transformedBody) {
+      var bodyWithUrl = transformedBody + '\n//# sourceURL=' + moduleKey;
+      try {
+        var fn = new AsyncFunction('__slf_import', '__slf_exports', '__slf_meta', bodyWithUrl);
+        return Promise.resolve(fn);
+      } catch (evalErr) {
+        var bridge = getNativePageEvalBridge();
+        if (!bridge || typeof bridge.postMessage !== 'function') {
+          return Promise.reject(evalErr);
+        }
+        return bridge
+          .postMessage({
+            kind: 'esm',
+            key: moduleKey,
+            code: bodyWithUrl
+          })
+          .then(function () {
+            var map = g.__SLF_ESM_FN__;
+            var compiledFn = map && map[moduleKey];
+            if (map) delete map[moduleKey];
+            if (typeof compiledFn !== 'function') {
+              throw new g.Error('Native PageEval failed to register module factory for ' + moduleKey);
+            }
+            return compiledFn;
+          });
+      }
+    }
+
+    function executeGlobalClassicCodeAsync(rawSource, scriptUrl) {
       var cleaned = rewriteSyntaxTokens(rawSource);
-      // Strip leading `'use strict';` directives so indirect `eval` binds top-level `var` & `function` onto `globalThis`!
+      if (cleaned === rawSource) return Promise.resolve(false);
       var sloppy = cleaned.replace(/^(?:\s*(['"])use strict\1\s*;?)+/, '');
       var codeWithUrl = sloppy + '\n//# sourceURL=' + scriptUrl;
-      if (typeof g.eval === 'function') {
-        (0, g.eval)(codeWithUrl);
-      } else {
-        // eslint-disable-next-line no-new-func
-        new g.Function(codeWithUrl).call(g);
+      try {
+        if (typeof g.eval === 'function') {
+          (0, g.eval)(codeWithUrl);
+        } else {
+          // eslint-disable-next-line no-new-func
+          new g.Function(codeWithUrl).call(g);
+        }
+        return Promise.resolve(true);
+      } catch (evalErr) {
+        var bridge = getNativePageEvalBridge();
+        if (!bridge || typeof bridge.postMessage !== 'function') {
+          return Promise.reject(evalErr);
+        }
+        return bridge
+          .postMessage({
+            kind: 'classic',
+            key: scriptUrl,
+            code: codeWithUrl
+          })
+          .then(function () {
+            return true;
+          });
       }
-      return cleaned !== rawSource;
     }
 
     function rescueSingleClassicScript(scriptUrl) {
@@ -1328,7 +1385,9 @@
       replayer.beginRescueWindow();
       fetchScriptText(scriptUrl)
         .then(function (rawSource) {
-          var wasSyntaxFixed = executeGlobalClassicCode(rawSource, scriptUrl);
+          return executeGlobalClassicCodeAsync(rawSource, scriptUrl);
+        })
+        .then(function (wasSyntaxFixed) {
           if (!wasSyntaxFixed) return;
           if (report && report.applied && report.applied.indexOf('ClassicScriptSyntaxRescue') === -1) {
             report.applied.push('ClassicScriptSyntaxRescue');
@@ -1395,18 +1454,14 @@
           } catch (_) {}
         }
         var transformed = transformModernJsModule(rawSource);
-        var fn = new AsyncFunction(
-          '__slf_import',
-          '__slf_exports',
-          '__slf_meta',
-          transformed + '\n//# sourceURL=' + url
-        );
-        var childImport = function (childSpec) {
-          return loadModuleSafe(String(childSpec), url, nextChain);
-        };
-        return fn(childImport, exportsObj, { url: url }).then(function () {
-          finalized[url] = exportsObj;
-          return exportsObj;
+        return compileModuleFunction(url, transformed).then(function (fn) {
+          var childImport = function (childSpec) {
+            return loadModuleSafe(String(childSpec), url, nextChain);
+          };
+          return fn(childImport, exportsObj, { url: url }).then(function () {
+            finalized[url] = exportsObj;
+            return exportsObj;
+          });
         });
       });
 
@@ -1419,16 +1474,12 @@
       var virtualUrl = base.replace(/#.*$/, '') + '__slf_inline_mod_' + (++inlineModSeq) + '.js';
       var exportsObj = Object.create(null);
       var transformed = transformModernJsModule(inlineCode);
-      var fn = new AsyncFunction(
-        '__slf_import',
-        '__slf_exports',
-        '__slf_meta',
-        transformed + '\n//# sourceURL=' + virtualUrl
-      );
-      var childImport = function (childSpec) {
-        return loadModuleSafe(String(childSpec), base, null);
-      };
-      return fn(childImport, exportsObj, { url: base });
+      return compileModuleFunction(virtualUrl, transformed).then(function (fn) {
+        var childImport = function (childSpec) {
+          return loadModuleSafe(String(childSpec), base, null);
+        };
+        return fn(childImport, exportsObj, { url: base });
+      });
     }
 
     function ensureDynamicScriptObserver() {
