@@ -1,6 +1,6 @@
 {
   "name": "safari-reborn-chrome-dylib",
-  "version": "3.0.2",
+  "version": "3.0.3",
   "description": "SafariReborn.dylib — Native Rust (SWC + LightningCSS) & WebKit Modernization Tweak for Chrome iOS on iOS 15 (TrollStore + TrollFools)",
   "private": true,
   "scripts": {

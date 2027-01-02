@@ -1318,15 +1318,102 @@
       try {
         sameOrigin = new g.URL(url, base).origin === pageOrigin;
       } catch (_) {}
-      return g
-        .fetch(url, {
-          credentials: sameOrigin ? 'same-origin' : 'omit',
-          cache: 'force-cache'
-        })
-        .then(function (res) {
-          if (!res.ok) throw new g.Error('HTTP ' + res.status + ' loading ' + url);
-          return res.text();
+      var init = {
+        credentials: sameOrigin ? 'same-origin' : 'omit',
+        cache: 'default'
+      };
+      var doFetch = function (reqInit) {
+        return g.fetch(url, reqInit).then(function (res) {
+          if (res && res.ok) return res.text();
+          var status = res ? res.status : 0;
+          var err = new g.Error('HTTP ' + status + ' loading ' + url);
+          err.httpStatus = status;
+          throw err;
         });
+      };
+      return doFetch(init).catch(function (err) {
+        // On 404, bypass any stale/negative HTTP cache entry once before giving up
+        if (err && err.httpStatus === 404) {
+          return doFetch({
+            credentials: sameOrigin ? 'same-origin' : 'omit',
+            cache: 'reload'
+          });
+        }
+        throw err;
+      });
+    }
+
+    function createMissingRolldownRuntimeShim() {
+      var namespace = Object.create(null);
+      Object.defineProperty(namespace, Symbol.toStringTag, { value: 'Module' });
+      var helperCache = Object.create(null);
+      var makeHelper = function (prop) {
+        return function () {
+          var args = arguments;
+          var first = args[0];
+          var second = args[1];
+          if (args.length >= 2 && first && typeof first === 'object' && second && typeof second === 'object') {
+            try {
+              for (var k of Object.keys(second)) {
+                if (k === 'default' || Object.prototype.hasOwnProperty.call(first, k)) continue;
+                try {
+                  Object.defineProperty(first, k, {
+                    enumerable: true,
+                    configurable: true,
+                    get: (function (src, key) {
+                      return function () {
+                        return src[key];
+                      };
+                    })(second, k)
+                  });
+                } catch (_) {}
+              }
+            } catch (_) {}
+            return first;
+          }
+          if (args.length === 1) {
+            if (first && typeof first === 'object') {
+              var wrapped = {};
+              try {
+                for (var k2 of Object.keys(first)) wrapped[k2] = first[k2];
+                if (!('default' in wrapped)) wrapped.default = first;
+              } catch (_) {}
+              return wrapped;
+            }
+            if (typeof first === 'function') return first;
+            if (first !== undefined && first !== null) return { default: first };
+            return {};
+          }
+          return undefined;
+        };
+      };
+      return new Proxy(namespace, {
+        get: function (target, prop) {
+          if (prop in target) return target[prop];
+          if (typeof prop !== 'string') return undefined;
+          // Never expose a callable `.then` trap or prototype helpers on the namespace proxy,
+          // otherwise `Promise.resolve(shim)` / `await __slf_import(...)` sees a thenable and hangs!
+          if (
+            prop === 'then' ||
+            prop === 'catch' ||
+            prop === 'finally' ||
+            prop === '__esModule' ||
+            prop === 'toString' ||
+            prop === 'valueOf' ||
+            prop === 'toJSON'
+          ) {
+            return undefined;
+          }
+          if (!helperCache[prop]) helperCache[prop] = makeHelper(prop);
+          return helperCache[prop];
+        },
+        has: function (target, prop) {
+          if (prop in target) return true;
+          if (typeof prop !== 'string') return false;
+          if (prop === 'then' || prop === '__esModule' || prop === 'default') return false;
+          return true;
+        }
+      });
     }
 
     function clearRescuedSyntaxError(scriptUrl) {
@@ -1546,24 +1633,49 @@
       var nextChain = Object.assign(Object.create(null), chain);
       nextChain[url] = true;
 
-      var p = fetchScriptText(url).then(function (rawSource) {
-        if (/\.json(?:[?#]|$)/i.test(url)) {
-          try {
-            exportsObj.default = JSON.parse(rawSource);
-            finalized[url] = exportsObj;
-            return exportsObj;
-          } catch (_) {}
-        }
-        return compileRawModuleFactory(url, rawSource).then(function (fn) {
-          var childImport = function (childSpec) {
-            return loadModuleSafe(String(childSpec), url, nextChain);
-          };
-          return fn(childImport, exportsObj, makeMetaObject(url)).then(function () {
-            finalized[url] = exportsObj;
-            return exportsObj;
+      var p = fetchScriptText(url).then(
+        function (rawSource) {
+          if (/\.json(?:[?#]|$)/i.test(url)) {
+            try {
+              exportsObj.default = JSON.parse(rawSource);
+              finalized[url] = exportsObj;
+              return exportsObj;
+            } catch (_) {}
+          }
+          return compileRawModuleFactory(url, rawSource).then(function (fn) {
+            var childImport = function (childSpec) {
+              return loadModuleSafe(String(childSpec), url, nextChain);
+            };
+            return fn(childImport, exportsObj, makeMetaObject(url)).then(function () {
+              finalized[url] = exportsObj;
+              return exportsObj;
+            });
           });
-        });
-      });
+        },
+        function (fetchErr) {
+          // Stale/purged sub-chunk (e.g. GitHub `rolldown-runtime-eil0g4P7.js` rotated on CDN):
+          // shim missing Rolldown runtime or return safe empty namespace on sub-chunk 404 instead of
+          // crashing the entire script chain and surfacing noisy [ESMRescueError]!
+          var isMissingSubChunk = Boolean(
+            fetchErr &&
+              fetchErr.httpStatus === 404 &&
+              parentUrl &&
+              /\/[^/]+$/.test(url)
+          );
+          if (isMissingSubChunk) {
+            if (/\/rolldown-runtime-[^/]+\.js(?:[?#]|$)/i.test(url)) {
+              var shim = createMissingRolldownRuntimeShim();
+              finalized[url] = shim;
+              return shim;
+            }
+            var emptyNs = Object.create(null);
+            Object.defineProperty(emptyNs, Symbol.toStringTag, { value: 'Module' });
+            finalized[url] = emptyNs;
+            return emptyNs;
+          }
+          throw fetchErr;
+        }
+      );
 
       inFlight[url] = { promise: p, exportsObj: exportsObj };
       return p;

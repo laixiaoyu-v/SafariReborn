@@ -447,5 +447,96 @@ test('Rolldown/Vite ESM namespace spec compliance & native __safariRebornCompile
   assert.equal(check.resolvedChunk, 'https://api.hoody.com/auth/hub/assets/lazy-chunk.js');
 });
 
+test('Stale GitHub rolldown-runtime 404 recovery: retries with cache reload, shims missing rolldown runtime without fatal ESMRescueError', async () => {
+  const fetchCacheModes = [];
+  const docListeners = new Map();
+  const moduleScripts = [
+    {
+      src: 'https://github.githubassets.com/assets/core-ecc944df721024a4.js',
+      getAttribute: (k) => (k === 'src' ? 'https://github.githubassets.com/assets/core-ecc944df721024a4.js' : null)
+    }
+  ];
+
+  const fakeDoc = {
+    readyState: 'complete',
+    documentElement: { nodeType: 1, tagName: 'HTML' },
+    querySelector(sel) {
+      if (sel === 'script[type="module"]') return moduleScripts[0];
+      return null;
+    },
+    querySelectorAll(sel) {
+      if (sel === 'script[type="module"]') return moduleScripts;
+      return [];
+    },
+    addEventListener(type, fn) {
+      if (!docListeners.has(type)) docListeners.set(type, []);
+      docListeners.get(type).push(fn);
+    },
+    dispatchEvent() {}
+  };
+
+  const ctx = vm.createContext({
+    URL,
+    Error,
+    Object,
+    Symbol,
+    Promise,
+    setTimeout,
+    clearTimeout,
+    location: { href: 'https://github.com/laixiaoyu-v/repo', origin: 'https://github.com' },
+    fetch: async (url, opts) => {
+      const mode = (opts && opts.cache) || 'default';
+      fetchCacheModes.push({ url: String(url), mode });
+      if (String(url).includes('rolldown-runtime-eil0g4P7.js')) {
+        return { ok: false, status: 404, text: async () => '' };
+      }
+      return {
+        ok: true,
+        status: 200,
+        text: async () => 'import { __toESM } from "./rolldown-runtime-eil0g4P7.js"; const wrapped = __toESM({ ok: 1 }); globalThis.__STALE_ROLLDOWN_SHIM_OK__ = Boolean(wrapped && wrapped.ok === 1);'
+      };
+    },
+    webkit: {
+      messageHandlers: {
+        __safariRebornCompiler: {
+          postMessage: async (req) => {
+            if (req.cmd === 'compileAndRegisterEsm') {
+              const compiled = ctx.__SafariRebornEsmRescue__.transformModernJsModule(req.code);
+              vm.runInContext(
+                `(window.__SLF_ESM_FN__=window.__SLF_ESM_FN__||{})[${JSON.stringify(req.key)}]=async function(__slf_import,__slf_exports,__slf_meta){${compiled}\n};`,
+                ctx
+              );
+              return { ok: true };
+            }
+            return { ok: true };
+          }
+        }
+      }
+    },
+    addEventListener() {},
+    document: fakeDoc
+  });
+  ctx.window = ctx;
+  ctx.globalThis = ctx;
+
+  vm.runInContext(rescueSource, ctx);
+  const report = { applied: [], errors: [] };
+  ctx.__SafariRebornEsmRescue__.bootEsmRescueIfNeeded(ctx, report, { forceTranspile: true });
+
+  await new Promise((r) => setTimeout(r, 40));
+
+  // 1. Must NOT use force-cache and must retry 404 with cache: 'reload'
+  assert.ok(fetchCacheModes.some((m) => m.mode !== 'force-cache'), 'Must not force stale cache');
+  assert.ok(
+    fetchCacheModes.some((m) => m.url.includes('rolldown-runtime-eil0g4P7.js') && m.mode === 'reload'),
+    'Retries missing rolldown-runtime with cache: reload'
+  );
+
+  // 2. Must recover via shim and NOT emit fatal ESMRescueError in report.errors
+  assert.equal(report.errors.length, 0, 'Stale missing rolldown-runtime 404 must not pollute report.errors');
+  assert.equal(ctx.__STALE_ROLLDOWN_SHIM_OK__, true, 'Rolldown runtime shim allows consumer module to execute cleanly');
+});
+
+
 
 
