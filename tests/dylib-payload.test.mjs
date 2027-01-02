@@ -214,7 +214,6 @@ test('api.hoody.com strict CSP regression: preserves <link> when style-src block
   const pageErrorListeners = [];
 
   let linkRemoved = false;
-  let linkDisabled = false;
   const mockLink = {
     tagName: 'LINK',
     disabled: false,
@@ -229,6 +228,12 @@ test('api.hoody.com strict CSP regression: preserves <link> when style-src block
       appendChild() {}
     },
     remove() { linkRemoved = true; }
+  };
+
+  const mockSharedClassic = {
+    tagName: 'SCRIPT',
+    src: 'https://api.hoody.com/auth/shared.js',
+    getAttribute(k) { return k === 'src' ? this.src : null; }
   };
 
   const sharedDoc = {
@@ -264,6 +269,7 @@ test('api.hoody.com strict CSP regression: preserves <link> when style-src block
     },
     querySelectorAll(sel) {
       if (sel.includes('link')) return [mockLink];
+      if (sel === 'script[src]:not([type="module"])') return [mockSharedClassic];
       if (sel === 'script[type="module"]') {
         return [{ src: 'https://api.hoody.com/auth/hub/assets/index.js', getAttribute: () => 'https://api.hoody.com/auth/hub/assets/index.js' }];
       }
@@ -330,10 +336,14 @@ test('api.hoody.com strict CSP regression: preserves <link> when style-src block
     AbortSignal,
     setTimeout,
     clearTimeout,
+    eval: (c) => vm.runInContext(c, isoCtx),
     CustomEvent: pageCtx.CustomEvent,
-    fetch: async () => ({
+    fetch: async (url) => ({
       ok: true,
-      text: async () => 'class HubBoot { static { globalThis.__HOODY_HUB_BOOTED__ = true; } }'
+      text: async () =>
+        String(url).endsWith('shared.js')
+          ? 'window.storedSession = function () { return { kind: "ok" }; };'
+          : 'class HubBoot { static { if (typeof storedSession !== "function") throw new Error("shared.js missing"); globalThis.__HOODY_HUB_BOOTED__ = storedSession().kind === "ok"; } }'
     }),
     location: pageCtx.location,
     navigator: pageCtx.navigator,

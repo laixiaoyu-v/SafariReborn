@@ -63,7 +63,38 @@
       var sheetEl = shadow.querySelector ? shadow.querySelector('.sheet') : null;
       if (sheetEl) {
         sheetEl.style.cssText =
-          'width:100%;max-width:460px;background:#f2f2f7;color:#1c1c1e;border-radius:18px 18px 0 0;padding:16px;max-height:82vh;overflow-y:auto;box-sizing:border-box;';
+          'width:100%;max-width:460px;background:#f2f2f7;color:#1c1c1e;border-radius:18px 18px 0 0;padding:16px;max-height:82vh;overflow-y:auto;box-sizing:border-box;font-family:-apple-system,sans-serif;';
+        var hdr = sheetEl.querySelector('.hdr');
+        if (hdr) hdr.style.cssText = 'display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;';
+        var titleEl = sheetEl.querySelector('.title');
+        if (titleEl) titleEl.style.cssText = 'font-size:17px;font-weight:700;';
+        var closeBtn = sheetEl.querySelector('.close-btn');
+        if (closeBtn) closeBtn.style.cssText = 'border:none;background:rgba(120,120,128,0.18);color:inherit;border-radius:999px;padding:5px 12px;font-size:13px;font-weight:600;';
+        var subs = sheetEl.querySelectorAll('.sub');
+        for (var si = 0; si < subs.length; si++) subs[si].style.cssText = 'font-size:12px;color:#6e6e73;margin-top:2px;';
+        var cards = sheetEl.querySelectorAll('.card');
+        for (var ci = 0; ci < cards.length; ci++) cards[ci].style.cssText = 'background:#ffffff;border-radius:12px;padding:10px 12px;margin-bottom:10px;';
+        var rows = sheetEl.querySelectorAll('.row');
+        for (var ri = 0; ri < rows.length; ri++) {
+          rows[ri].style.cssText = 'display:flex;justify-content:space-between;align-items:center;padding:6px 0;gap:10px;' +
+            (ri > 0 ? 'border-top:1px solid rgba(120,120,128,0.18);' : '');
+        }
+        var lbls = sheetEl.querySelectorAll('.lbl');
+        for (var li = 0; li < lbls.length; li++) lbls[li].style.cssText = 'font-size:14px;font-weight:500;';
+        var descs = sheetEl.querySelectorAll('.desc');
+        for (var di = 0; di < descs.length; di++) descs[di].style.cssText = 'font-size:11px;color:#6e6e73;margin-top:2px;';
+        var cbs = sheetEl.querySelectorAll('input[type="checkbox"]');
+        for (var bi = 0; bi < cbs.length; bi++) cbs[bi].style.cssText = 'width:20px;height:20px;flex-shrink:0;accent-color:#34c759;';
+        var chipsWrap = sheetEl.querySelector('.chips');
+        if (chipsWrap) chipsWrap.style.cssText = 'display:flex;flex-wrap:wrap;gap:5px;margin-top:6px;';
+        var chips = sheetEl.querySelectorAll('.chip');
+        for (var chi = 0; chi < chips.length; chi++) {
+          chips[chi].style.cssText = 'font-size:11px;padding:3px 7px;border-radius:6px;background:rgba(0,122,255,0.14);color:#0a84ff;font-family:ui-monospace,Menlo,monospace;display:inline-block;';
+        }
+        var errBox = sheetEl.querySelector('.err');
+        if (errBox) errBox.style.cssText = 'margin-top:8px;padding:8px;border-radius:8px;background:rgba(255,59,48,0.14);color:#ff453a;font-size:11px;font-family:ui-monospace,Menlo,monospace;white-space:pre-wrap;word-break:break-all;';
+        var saveBtn = sheetEl.querySelector('.save-btn');
+        if (saveBtn) saveBtn.style.cssText = 'width:100%;border:none;border-radius:11px;padding:12px;background:#007aff;color:#fff;font-size:15px;font-weight:600;margin-top:4px;';
       }
     }
 

@@ -1475,6 +1475,43 @@
         }
 
         replayer.beginRescueWindow();
+
+        // When ESM rescue runs inside isolatedWorld (strict-CSP fallback), classic `<script src="...">`
+        // libraries (e.g. jQuery, `shared.js`, `hub-boot-gate.js`) only ran in pageWorld.
+        // Mirror same-origin classic scripts into isolatedWorld from browser cache before booting ESM!
+        if (g.__SAFARI_REBORN_DYLIB_ISOLATED__ && doc.querySelectorAll) {
+          var preClassic = doc.querySelectorAll('script[src]:not([type="module"])');
+          for (var pc = 0; pc < preClassic.length; pc++) {
+            (function (cEl) {
+              if (cEl.__slfIsoClassicLoaded) return;
+              cEl.__slfIsoClassicLoaded = true;
+              var cSrc = cEl.src || (cEl.getAttribute && cEl.getAttribute('src'));
+              if (!cSrc) return;
+              var isSameOrig = false;
+              try {
+                isSameOrig = new g.URL(cSrc, currentBaseUrl()).origin === (g.location && g.location.origin);
+              } catch (_) {}
+              if (!isSameOrig) return;
+
+              moduleChainPromise = moduleChainPromise
+                .then(function () {
+                  return fetchScriptText(cSrc);
+                })
+                .then(function (rawClassic) {
+                  var cleanedClassic = rewriteSyntaxTokens(rawClassic);
+                  var codeWithUrl = cleanedClassic + '\n//# sourceURL=' + cSrc;
+                  if (typeof g.eval === 'function') {
+                    (0, g.eval)(codeWithUrl);
+                  } else {
+                    // eslint-disable-next-line no-new-func
+                    new g.Function(codeWithUrl).call(g);
+                  }
+                })
+                .catch(function () {});
+            })(preClassic[pc]);
+          }
+        }
+
         for (var s = 0; s < pending.length; s++) {
           (function (scriptEl) {
             var src = scriptEl.src || (scriptEl.getAttribute && scriptEl.getAttribute('src'));
