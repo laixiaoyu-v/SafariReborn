@@ -360,17 +360,16 @@ test('api.hoody.com strict CSP regression: preserves <link> when style-src block
   assert.equal(linkRemoved, false, 'Original <link> MUST NOT be removed when style-src blocks inline <style>');
   assert.equal(mockLink.disabled, false, 'Original <link> MUST remain enabled');
 
-  // Now simulate late async module SyntaxError AFTER DOMContentLoaded!
+  // Simulate late async module SyntaxError firing ONLY in pageWorld (as in real WebKit)!
   const errEvt = {
     message: 'SyntaxError: Invalid regular expression: invalid group specifier name',
     filename: 'https://api.hoody.com/auth/hub/assets/boot.js',
     lineno: 1
   };
   for (const fn of pageErrorListeners) fn(errEvt);
-  for (const fn of isoErrorListeners) fn(errEvt);
 
   await new Promise((r) => setTimeout(r, 35));
-  assert.equal(vm.runInContext('globalThis.__HOODY_HUB_BOOTED__', isoCtx), true, 'Late module SyntaxError rescued by isolatedWorld');
+  assert.equal(vm.runInContext('globalThis.__HOODY_HUB_BOOTED__', isoCtx), true, 'Late module SyntaxError in pageWorld woke isolatedWorld via CustomEvent');
   assert.equal(
     vm.runInContext('window.__SAFARI_LEGACY_FIX_REPORT__.errors.length', pageCtx),
     0,

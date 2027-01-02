@@ -140,19 +140,34 @@ ${panelCode}
     window.__SafariRebornEsmRescue__.installSafeRegExpWrapper(window);
     window.__SafariRebornEsmRescue__.installInteractiveDomPolyfills(window, report.applied);
 
+    // Track syntax errors & failed <script type="module"> tags in pageWorld and wake isolatedWorld immediately!
     window.addEventListener(
       'error',
       function (evt) {
         var msg = String((evt && evt.message) || '');
-        if (
+        var target = evt && evt.target;
+        var isModTagError =
+          target &&
+          target.tagName === 'SCRIPT' &&
+          String(target.type || '').toLowerCase() === 'module';
+        var isSyntax =
           msg.indexOf('SyntaxError') !== -1 ||
           msg.indexOf('Invalid regular expression') !== -1 ||
           msg.indexOf('Unexpected token') !== -1 ||
-          msg.indexOf('Module specifier') !== -1
-        ) {
+          msg.indexOf('Module specifier') !== -1;
+
+        if (isSyntax || isModTagError) {
+          var srcUrl = (evt && evt.filename) || (target && target.src) || '1';
           if (document.documentElement) {
-            document.documentElement.setAttribute('data-slf-syntax-crash', (evt && evt.filename) || '1');
+            document.documentElement.setAttribute('data-slf-syntax-crash', srcUrl);
           }
+          try {
+            document.dispatchEvent(
+              new CustomEvent('__SafariRebornSyntaxCrash__', {
+                detail: JSON.stringify({ url: srcUrl, isModTagError: Boolean(isModTagError) })
+              })
+            );
+          } catch (_) {}
         }
       },
       true

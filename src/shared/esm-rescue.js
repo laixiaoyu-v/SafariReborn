@@ -1502,10 +1502,15 @@
           replayer.endRescueWindow();
           clearRescuedSyntaxError('*');
           // Dismiss chunk-rescue fallback banner (e.g. api.hoody.com `#hub-chunk-rescue`) once Hub boots cleanly
-          try {
-            var chunkBanner = doc.getElementById && doc.getElementById('hub-chunk-rescue');
-            if (chunkBanner && chunkBanner.remove) chunkBanner.remove();
-          } catch (_) {}
+          var removeRescueBanner = function () {
+            try {
+              var chunkBanner = doc.getElementById && doc.getElementById('hub-chunk-rescue');
+              if (chunkBanner && chunkBanner.remove) chunkBanner.remove();
+            } catch (_) {}
+          };
+          removeRescueBanner();
+          g.setTimeout(removeRescueBanner, 400);
+          g.setTimeout(removeRescueBanner, 1200);
         });
       }
 
@@ -1519,38 +1524,57 @@
     }
 
     // Automatic SyntaxError / RegExp Lookbehind crash detector for ANY website!
+    function triggerSyntaxRescue(failedUrl) {
+      var hasModules = Boolean(doc.querySelector && doc.querySelector('script[type="module"]'));
+      if (hasModules && !rescueActiveMode) {
+        if (doc.readyState === 'loading') {
+          doc.addEventListener(
+            'DOMContentLoaded',
+            function () {
+              processPendingModuleScripts('AutoSyntaxESMRescue');
+            },
+            { once: true }
+          );
+        } else {
+          processPendingModuleScripts('AutoSyntaxESMRescue');
+        }
+      } else if (failedUrl && /^https?:/i.test(failedUrl)) {
+        rescueSingleClassicScript(failedUrl);
+      }
+    }
+
     if (typeof g.addEventListener === 'function') {
       g.addEventListener(
         'error',
         function (evt) {
           var msg = String((evt && evt.message) || '');
+          var target = evt && evt.target;
+          var isModTagError =
+            target &&
+            target.tagName === 'SCRIPT' &&
+            String(target.type || '').toLowerCase() === 'module';
           var isSyntaxCrash =
             msg.indexOf('SyntaxError') !== -1 ||
             msg.indexOf('Invalid regular expression') !== -1 ||
             msg.indexOf('Unexpected token') !== -1 ||
             msg.indexOf('Module specifier') !== -1;
-          if (!isSyntaxCrash) return;
-
-          var failedUrl = (evt && evt.filename) || '';
-          var hasModules = Boolean(doc.querySelector && doc.querySelector('script[type="module"]'));
-          if (hasModules && !rescueActiveMode) {
-            if (doc.readyState === 'loading') {
-              doc.addEventListener(
-                'DOMContentLoaded',
-                function () {
-                  processPendingModuleScripts('AutoSyntaxESMRescue');
-                },
-                { once: true }
-              );
-            } else {
-              processPendingModuleScripts('AutoSyntaxESMRescue');
-            }
-          } else if (failedUrl && /^https?:/i.test(failedUrl)) {
-            rescueSingleClassicScript(failedUrl);
-          }
+          if (!isSyntaxCrash && !isModTagError) return;
+          triggerSyntaxRescue((evt && evt.filename) || (target && target.src) || '');
         },
         true
       );
+    }
+
+    // Cross-world wakeup from pageWorld (because WebKit window ErrorEvents don't cross WKContentWorlds!)
+    if (doc && typeof doc.addEventListener === 'function') {
+      doc.addEventListener('__SafariRebornSyntaxCrash__', function (evt) {
+        var failedUrl = '';
+        try {
+          var d = JSON.parse((evt && evt.detail) || '{}');
+          failedUrl = d.url || '';
+        } catch (_) {}
+        triggerSyntaxRescue(failedUrl);
+      });
     }
 
     function checkProactiveRescue() {
