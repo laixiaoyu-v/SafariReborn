@@ -556,16 +556,19 @@
     // 13. requestIdleCallback & cancelIdleCallback (missing in Safari iOS 15.7!)
     if (typeof g.requestIdleCallback !== 'function') {
       defineMethod(g, 'requestIdleCallback', function requestIdleCallback(cb, opts) {
-        var start = g.Date.now();
-        var timeout = opts && typeof opts.timeout === 'number' ? g.Math.min(opts.timeout, 50) : 1;
+        var delay = opts && typeof opts.timeout === 'number' && opts.timeout > 0
+          ? g.Math.min(opts.timeout, 16)
+          : 1;
         return g.setTimeout(function () {
+          // Record slice start INSIDE timer callback so `timeRemaining()` starts at ~16ms instead of 0ms!
+          var sliceStart = g.Date.now();
           cb({
             didTimeout: false,
             timeRemaining: function () {
-              return g.Math.max(0, 50 - (g.Date.now() - start));
+              return g.Math.max(0, 16 - (g.Date.now() - sliceStart));
             }
           });
-        }, timeout);
+        }, delay);
       });
       defineMethod(g, 'cancelIdleCallback', function cancelIdleCallback(id) {
         g.clearTimeout(id);
@@ -1050,6 +1053,27 @@
       };
 
       var patchedLinkCount = 0;
+      var inlineStyleCspChecked = false;
+      var inlineStyleBlockedByCsp = false;
+
+      var checkInlineStyleAllowedByCsp = function () {
+        if (inlineStyleCspChecked) return !inlineStyleBlockedByCsp;
+        var mount = doc.head || doc.documentElement;
+        if (!mount || !doc.createElement) return true;
+        inlineStyleCspChecked = true;
+        try {
+          var probeStyle = doc.createElement('style');
+          probeStyle.__slfPatched = true;
+          probeStyle.textContent = '/*slf*/';
+          mount.appendChild(probeStyle);
+          if (probeStyle.sheet === null) {
+            inlineStyleBlockedByCsp = true;
+          }
+          if (probeStyle.remove) probeStyle.remove();
+        } catch (_) {}
+        return !inlineStyleBlockedByCsp;
+      };
+
       var patchLinkNode = function (link) {
         if (!link || link.tagName !== 'LINK' || link.__slfPatched) return;
         var rel = (link.getAttribute ? link.getAttribute('rel') : link.rel) || '';
@@ -1057,6 +1081,11 @@
         var href = link.href || (link.getAttribute && link.getAttribute('href'));
         if (!href || typeof g.fetch !== 'function') return;
         if (link.disabled) return;
+        // Skip heavy multi-MB CSS fetch & compile immediately if page CSP (`style-src 'self'`) blocks inline `<style>`!
+        if (!checkInlineStyleAllowedByCsp()) {
+          link.__slfPatched = true;
+          return;
+        }
 
         link.__slfPatched = true;
         var isSameOrigin = false;

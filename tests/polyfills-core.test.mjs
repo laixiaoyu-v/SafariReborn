@@ -206,6 +206,13 @@ test('iOS 15.7 simulation: preserves native 15.4+ methods and polyfills all 16+/
   // RegExp.escape
   const escaped = vm.runInContext(`RegExp.escape('a+b.c?d[0]')`, ctx);
   assert.equal(escaped, 'a\\+b\\.c\\?d\\[0\\]');
+
+  // requestIdleCallback must grant >8ms budget inside callback even when `{ timeout: 4000 }` is passed!
+  const idleBudget = await vm.runInContext(
+    `new Promise(resolve => requestIdleCallback(d => resolve(d.timeRemaining()), { timeout: 4000 }))`,
+    ctx
+  );
+  assert.ok(idleBudget > 8, `Expected timeRemaining() > 8ms, got ${idleBudget}`);
 });
 
 test('iOS 15.0-15.3 fallback: polyfills Object.hasOwn, at(), findLast(), structuredClone, crypto.randomUUID', () => {

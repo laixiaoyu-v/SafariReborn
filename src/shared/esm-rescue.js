@@ -34,8 +34,53 @@
   }
 
   /**
-   * Strips lookbehind assertions `(?<=...)` / `(?<!...)` inside a regex pattern string
-   * so Safari < 16.4 does not throw a fatal `SyntaxError: Invalid regular expression`.
+   * Counts unescaped capturing groups `(...)` (excluding `(?:`, `(?=`, `(?!`, `(?<=`, `(?<!`, `(?i:`)
+   * inside a removed lookbehind so we can emit empty `()` placeholders and preserve `\1` / `match[1]` indices!
+   */
+  function countCapturingGroupsInSlice(slice) {
+    var count = 0;
+    var inClass = false;
+    for (var i = 0; i < slice.length; i++) {
+      var c = slice[i];
+      if (c === '\\') {
+        i++;
+        continue;
+      }
+      if (c === '[') inClass = true;
+      else if (c === ']' && inClass) inClass = false;
+      else if (!inClass && c === '(') {
+        if (slice[i + 1] !== '?') {
+          count++;
+        } else if (slice[i + 2] === '<' && slice[i + 3] !== '=' && slice[i + 3] !== '!') {
+          // Named capturing group `(?<name>...)`
+          count++;
+        }
+      }
+    }
+    return count;
+  }
+
+  function isAlternationBoundaryBefore(str) {
+    if (!str) return true;
+    var last = str[str.length - 1];
+    if (last === '|') return true;
+    if (last === '(') return true;
+    if (last === ':' && str.length >= 3 && str.slice(-3) === '(?:') return true;
+    return false;
+  }
+
+  function isAlternationBoundaryAfter(pattern, pos) {
+    if (pos >= pattern.length) return true;
+    var ch = pattern[pos];
+    return ch === '|' || ch === ')';
+  }
+
+  /**
+   * Strips lookbehind assertions `(?<=...)` / `(?<!...)` and ES2025 inline modifiers `(?i:...)`
+   * inside a regex pattern string so Safari < 16.4 does not throw `SyntaxError`:
+   * - Preserves capturing group indices via empty `()` placeholders when groups existed inside `(?<=(...))`
+   * - Replaces standalone alternation-branch lookbehinds (e.g. `\b|(?<=_)`) with impossible match `(?!x)x`
+   *   instead of `""`, preventing `RegExp("a|", "g")` from matching empty strings everywhere and hanging loops!
    */
   function sanitizeLookbehindPattern(pattern) {
     if (
@@ -74,7 +119,6 @@
         pattern[i + 1] === '?' &&
         /^[ims-]+:/.test(pattern.slice(i + 2, i + 10))
       ) {
-        // Downgrade ES2025 RegExp inline modifiers `(?i:foo)` -> `(?:foo)`
         var colonOffset = pattern.indexOf(':', i + 2);
         out += '(?:';
         i = colonOffset + 1;
@@ -87,7 +131,6 @@
         pattern[i + 2] === '<' &&
         (pattern[i + 3] === '=' || pattern[i + 3] === '!')
       ) {
-        var isPositive = pattern[i + 3] === '=';
         var depth = 1;
         var j = i + 4;
         var innerClass = false;
@@ -105,9 +148,12 @@
           }
           j++;
         }
-        // For positive lookbehind `(?<=...)` drop assertion to zero-width match;
-        // for negative lookbehind `(?<!...)` keep safe zero-width match (or impossible match only if standalone)
-        out += isPositive ? '' : '';
+        var innerLookbehind = pattern.slice(i + 4, j - 1);
+        var capCount = countCapturingGroupsInSlice(innerLookbehind);
+        var capPlaceholders = capCount > 0 ? '()'.repeat(capCount) : '';
+        var standaloneBranch =
+          isAlternationBoundaryBefore(out) && isAlternationBoundaryAfter(pattern, j);
+        out += standaloneBranch ? '(?!x)x' + capPlaceholders : capPlaceholders;
         i = j;
         continue;
       }
@@ -1611,7 +1657,9 @@
         });
       }
 
-      if (opts.forceTranspile && doc.querySelectorAll) {
+      // Only re-fetch classic external scripts under `forceTranspile` when the page has NO `<script type="module">`
+      // (avoids re-running already-executed pageWorld classic globals like `shared.js` on module SPAs!)
+      if (opts.forceTranspile && allModScripts.length === 0 && doc.querySelectorAll) {
         var classicScripts = doc.querySelectorAll('script[src]:not([type="module"])');
         for (var c = 0; c < classicScripts.length; c++) {
           var cSrc = classicScripts[c].src || classicScripts[c].getAttribute('src');
@@ -1680,14 +1728,6 @@
         processPendingModuleScripts('ESM&ImportMapRescue');
       } else if (opts.forceTranspile) {
         processPendingModuleScripts('ForceTranspileRescue');
-      }
-      // Also check if a classic script crashed before DOMContentLoaded while forceTranspile is on
-      if (opts.forceTranspile && doc.querySelectorAll) {
-        var classicScripts = doc.querySelectorAll('script[src]:not([type="module"])');
-        for (var c = 0; c < classicScripts.length; c++) {
-          var cSrc = classicScripts[c].src || classicScripts[c].getAttribute('src');
-          if (cSrc) rescueSingleClassicScript(cSrc);
-        }
       }
     }
 

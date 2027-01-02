@@ -118,6 +118,7 @@ test('Chrome dylib v2.5 Native pageWorld C++ PageEval bridge: rescues strict-CSP
   class FakeHTMLFormElement extends FakeHTMLElement {}
 
   let pageEvalBridgeCalls = 0;
+  let cssFetchCalls = 0;
 
   const pageCtx = vm.createContext({
     URL,
@@ -135,6 +136,7 @@ test('Chrome dylib v2.5 Native pageWorld C++ PageEval bridge: rescues strict-CSP
     },
     fetch: async (url) => {
       if (String(url).endsWith('.css')) {
+        cssFetchCalls++;
         return { ok: true, text: async () => '.card { color: light-dark(#000, #fff); }' };
       }
       return {
@@ -197,6 +199,7 @@ test('Chrome dylib v2.5 Native pageWorld C++ PageEval bridge: rescues strict-CSP
 
   await new Promise((r) => setTimeout(r, 20));
   assert.equal(linkRemoved, false, 'Original <link> kept intact when style-src blocks inline <style>');
+  assert.equal(cssFetchCalls, 0, 'Skips heavy multi-MB CSS fetch & compile when style-src blocks inline <style>');
 
   // Simulate late module SyntaxError in pageWorld
   for (const fn of pageErrorListeners) {

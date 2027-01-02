@@ -49,6 +49,18 @@ test('ESM & Safari 16.4+ syntax transpiler: sanitizes lookbehind regex literals 
   const cleanedStr = rescue.sanitizeLookbehindPattern('(?:^|[^g])news(?!sapphire)|(?<! channel/|google/)google');
   assert.doesNotMatch(cleanedStr, /\(\?<[=!]/);
   assert.ok(new RegExp(cleanedStr).test('google'));
+
+  // Standalone alternation branches (`(?:\b|(?<=a)|(?<=b))`) must NOT collapse to `(?:\b||)` matching empty string everywhere!
+  const altStr = rescue.sanitizeLookbehindPattern('(?:\\b|(?<=foo)|(?<=bar))');
+  const altRe = new RegExp(altStr, 'uy');
+  altRe.lastIndex = 1; // middle of word 'hello' (not a word boundary!)
+  assert.equal(altRe.test('hello'), false, 'Sanitized alternation lookbehind must not match empty string at non-boundary');
+
+  // Capturing groups inside stripped lookbehind `(?<=(prefix))\\[hidden\\]` must preserve `match[1]` slot!
+  const capStr = rescue.sanitizeLookbehindPattern('(?<=(secret_))\\[hidden\\]');
+  const capMatch = 'secret_[hidden]'.match(new RegExp(capStr));
+  assert.ok(capMatch);
+  assert.equal(capMatch.length, 2, 'Preserves capture group count inside stripped lookbehind');
 });
 
 test('ESM transpiler: handles back-to-back imports, named/namespace exports, and dynamic import()', async () => {
@@ -308,7 +320,7 @@ test('Classic script lookbehind SyntaxError rescue (hoody.com pattern): transpil
 
   assert.ok(report.applied.includes('ClassicScriptSyntaxRescue'));
   assert.equal(report.errors.length, 0, 'Rescued Syntax/RegExp error is cleared from report.errors');
-  assert.deepEqual(Array.from(vm.runInContext('hoodySplitTokens', fakeCtx)), ['a', '.', 'b', '/', 'c']);
+  assert.deepEqual(Array.from(vm.runInContext('hoodySplitTokens', fakeCtx)), ['a.', 'b', '/', 'c']);
 });
 
 test('ES2024/2025 syntax transpiler: downgrades RegExp /v flag, inline (?i:...) modifiers, and JSON import attributes', async () => {
