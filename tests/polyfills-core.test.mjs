@@ -304,6 +304,7 @@ test('GitHub Primer CSS regression on iOS 15.7: compiles @media range syntax, ca
     @media (width<=calc(48rem - .02px)){.mobile-only{display:flex;overflow:clip}}
     @media screen and (width>=768px) and (width<=1011.98px){.tablet-grid{display:grid}}
     @media only screen and (resolution>=192dpi){.retina{background-size:50%}}
+    @media (-webkit-device-pixel-ratio<=1.5),(max-resolution:1.5dppx){.lowdpi{zoom:1}}
     @container banner (width<=500px){.banner-compact{flex-direction:column}}
     @container (width<20rem){.tiny-card{padding:4px}}
     .prc-TooltipV2-Tooltip-tLeuB[popover]:popover-open{display:block}
@@ -325,6 +326,7 @@ test('GitHub Primer CSS regression on iOS 15.7: compiles @media range syntax, ca
   assert.match(out, /overflow:hidden/);
   assert.match(out, /@media screen and \(min-width: 768px\) and \(max-width: 1011\.98px\)\{/);
   assert.match(out, /\(-webkit-min-device-pixel-ratio: 2\)/);
+  assert.match(out, /\(-webkit-max-device-pixel-ratio: 1\.5\)/);
   assert.match(out, /@media \(max-width: 500px\)\s*\{/);
   assert.match(out, /@media \(max-width: 319\.98px\)\s*\{/);
   assert.match(out, /\[popover\]\.\\:popover-open\{display:block\}/);

@@ -205,14 +205,18 @@
 
     function showErrorRescuePill() {
       if (pillDismissed || panelVisible) return;
-      // Only show rescue pill if page looks broken/blank or hit a Syntax/RegExp error
       var errs = (report && report.errors) || [];
-      if (!errs.length) return;
+      var root = shadow;
+      var existingPill = root && root.querySelector ? root.querySelector('.pill') : null;
+      if (!errs.length) {
+        if (existingPill) existingPill.classList.remove('show');
+        return;
+      }
       var hasSyntaxErr = errs.some(function (e) { return e.type === 'Syntax/RegExp'; });
       var bodyTextLen = doc.body && doc.body.innerText ? doc.body.innerText.trim().length : 0;
       if (!hasSyntaxErr && bodyTextLen > 120) return;
 
-      var root = ensureShadowRoot();
+      root = ensureShadowRoot();
       var pill = root.querySelector('.pill');
       if (!pill) {
         pill = doc.createElement('div');
@@ -281,9 +285,12 @@
     }
     g.addEventListener('hashchange', checkHashTrigger);
 
-    // Watch for white-screen errors
+    // Watch for white-screen errors or cleared errors after auto-rescue
     doc.addEventListener('__SafariLegacyFixReport__', function () {
       g.setTimeout(showErrorRescuePill, 400);
+    });
+    doc.addEventListener('__SafariLegacyFixPing__', function () {
+      g.setTimeout(showErrorRescuePill, 150);
     });
 
     // Expose programmatic API for verification page & console

@@ -24,11 +24,33 @@ test('Universal CSS compiler: resolves Tailwind v4 oklch variables inside color-
     }
   `;
 
-  const out = cssUni.downgradeModernColors(tailwindV4Css, false, false);
+  const out = cssUni.downgradeModernColors(tailwindV4Css, false, false, true, false);
   assert.doesNotMatch(out, /color-mix\(/);
   assert.match(out, /rgba\(0,\s*122,\s*255,\s*0\.25\)/);
   assert.match(out, /color:\s*rgb\(255,\s*255,\s*255\)/);
   assert.match(out, /border-color:\s*currentColor/);
+
+  // 3. `light-dark()` + `color-mix()` combined (hoody.com / hoody.com/hub/ CSS pattern)
+  const hoodyCss = `
+    :root {
+      --paper: light-dark(#f6f6f3, #0e0e0d);
+      --ink: light-dark(#141413, #f2f2ee);
+      --line: light-dark(#1414131f, #f2f2ee24);
+    }
+    .panel {
+      background: color-mix(in oklab, var(--paper) 80%, transparent);
+      color: var(--ink);
+    }
+  `;
+  const hoodyLight = cssUni.downgradeModernColors(hoodyCss, false, false, false, false);
+  assert.doesNotMatch(hoodyLight, /light-dark\(/);
+  assert.doesNotMatch(hoodyLight, /color-mix\(/);
+  assert.match(hoodyLight, /--paper:\s*#f6f6f3/);
+  assert.match(hoodyLight, /background:\s*rgba\(246,\s*246,\s*243,\s*0\.8\)/);
+
+  const hoodyDark = cssUni.downgradeModernColors(hoodyCss, false, false, false, true);
+  assert.match(hoodyDark, /--paper:\s*#0e0e0d/);
+  assert.match(hoodyDark, /background:\s*rgba\(14,\s*14,\s*13,\s*0\.8\)/);
 });
 
 test('Universal CSS compiler: flattens native CSS Nesting (&, bare child selectors, and nested @media) while skipping flat sheets', () => {

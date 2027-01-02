@@ -1252,6 +1252,21 @@
         });
     }
 
+    function clearRescuedSyntaxError(scriptUrl) {
+      if (!report || !Array.isArray(report.errors)) return;
+      var before = report.errors.length;
+      report.errors = report.errors.filter(function (e) {
+        if (!e || e.type !== 'Syntax/RegExp') return true;
+        if (!scriptUrl) return false;
+        return e.source !== scriptUrl;
+      });
+      if (report.errors.length !== before && doc.dispatchEvent && typeof g.CustomEvent === 'function') {
+        try {
+          doc.dispatchEvent(new g.CustomEvent('__SafariLegacyFixPing__'));
+        } catch (_) {}
+      }
+    }
+
     function rescueSingleClassicScript(scriptUrl) {
       if (!scriptUrl || rescuedClassicUrls[scriptUrl]) return;
       rescuedClassicUrls[scriptUrl] = true;
@@ -1260,12 +1275,18 @@
         .then(function (rawSource) {
           var cleaned = rewriteSyntaxTokens(rawSource);
           if (cleaned === rawSource) return;
-          // eslint-disable-next-line no-new-func
-          var fn = new g.Function(cleaned + '\n//# sourceURL=' + scriptUrl);
-          fn.call(g);
+          // Execute in global scope (`(0, g.eval)`) so top-level `var` / `function` declarations land on `window`!
+          var codeWithUrl = cleaned + '\n//# sourceURL=' + scriptUrl;
+          if (typeof g.eval === 'function') {
+            (0, g.eval)(codeWithUrl);
+          } else {
+            // eslint-disable-next-line no-new-func
+            new g.Function(codeWithUrl).call(g);
+          }
           if (report && report.applied && report.applied.indexOf('ClassicScriptSyntaxRescue') === -1) {
             report.applied.push('ClassicScriptSyntaxRescue');
           }
+          clearRescuedSyntaxError(scriptUrl);
         })
         .catch(function () {})
         .then(function () {
@@ -1484,6 +1505,14 @@
         processPendingModuleScripts('ESM&ImportMapRescue');
       } else if (opts.forceTranspile) {
         processPendingModuleScripts('ForceTranspileRescue');
+      }
+      // Also check if a classic script crashed before DOMContentLoaded while forceTranspile is on
+      if (opts.forceTranspile && doc.querySelectorAll) {
+        var classicScripts = doc.querySelectorAll('script[src]:not([type="module"])');
+        for (var c = 0; c < classicScripts.length; c++) {
+          var cSrc = classicScripts[c].src || classicScripts[c].getAttribute('src');
+          if (cSrc) rescueSingleClassicScript(cSrc);
+        }
       }
     }
 

@@ -665,6 +665,11 @@
         return '(-webkit-min-device-pixel-ratio: ' + dppxMatch[1] + ')';
       }
     }
+    if (prop === '-webkit-device-pixel-ratio' || prop === 'device-pixel-ratio') {
+      if (op === '>=') return '(-webkit-min-device-pixel-ratio: ' + val + ')';
+      if (op === '<=') return '(-webkit-max-device-pixel-ratio: ' + val + ')';
+      return '(-webkit-device-pixel-ratio: ' + val + ')';
+    }
     if (op === '>=') return '(min-' + prop + ': ' + val + ')';
     if (op === '<=') return '(max-' + prop + ': ' + val + ')';
     if (op === '>') return '(min-' + prop + ': ' + adjustStrictBoundValue(val, 0.02) + ')';
@@ -701,9 +706,9 @@
       }
     );
 
-    // 2. Standard single-sided: `(width >= 768px)`, `(width<=767.98px)`, `(resolution>=192dpi)`
+    // 2. Standard single-sided: `(width >= 768px)`, `(-webkit-device-pixel-ratio<=1.5)`, `(resolution>=192dpi)`
     out = out.replace(
-      /\(\s*(width|height|device-width|device-height|inline-size|block-size|resolution|aspect-ratio)\s*(<=|<|>=|>)\s*([^()<>]+?)\s*\)/gi,
+      /\(\s*(-webkit-device-pixel-ratio|device-pixel-ratio|width|height|device-width|device-height|inline-size|block-size|resolution|aspect-ratio)\s*(<=|<|>=|>)\s*([^()<>]+?)\s*\)/gi,
       function (_, prop, op, val) {
         return convertSingleComparison(prop, op, val);
       }
@@ -711,7 +716,7 @@
 
     // 3. Reversed single-sided: `(768px <= width)`
     out = out.replace(
-      /\(\s*([^()<>=\s]+)\s*(<=|<|>=|>)\s*(width|height|device-width|device-height|inline-size|block-size|resolution|aspect-ratio)\s*\)/gi,
+      /\(\s*([^()<>=\s]+)\s*(<=|<|>=|>)\s*(-webkit-device-pixel-ratio|device-pixel-ratio|width|height|device-width|device-height|inline-size|block-size|resolution|aspect-ratio)\s*\)/gi,
       function (_, val, op, prop) {
         return convertSingleComparison(prop, flipOp(op), val);
       }
@@ -746,16 +751,18 @@
     var out = cssText;
     var cssUni = getCssUniversalHelper(typeof globalThis !== 'undefined' ? globalThis : null);
 
-    // 0. Native CSS Nesting flattening + color-mix() / oklch() / modern pseudo-selector protection + AVIF CSS url() rewrite
+    // 0. Native CSS Nesting flattening + light-dark() / color-mix() / oklch() / modern pseudo-selector protection + AVIF CSS url() rewrite
     if (cssUni) {
       if (caps.supportsCssNesting === false) {
         out = cssUni.flattenCssNestingIfNeeded(out, false);
       }
-      if (caps.supportsColorMix === false || caps.supportsOklch === false) {
+      if (caps.supportsColorMix === false || caps.supportsOklch === false || caps.supportsLightDark === false) {
         out = cssUni.downgradeModernColors(
           out,
           caps.supportsColorMix !== false,
-          caps.supportsOklch !== false
+          caps.supportsOklch !== false,
+          caps.supportsLightDark !== false,
+          Boolean(caps.isDarkMode)
         );
       }
       out = cssUni.protectModernPseudoSelectors(out);
@@ -813,9 +820,11 @@
   function detectCssCapabilities(g) {
     var cssSupports = g.CSS && typeof g.CSS.supports === 'function' ? g.CSS.supports.bind(g.CSS) : null;
     var supportsMediaRange = false;
+    var isDarkMode = false;
     try {
       if (typeof g.matchMedia === 'function') {
         supportsMediaRange = Boolean(g.matchMedia('(width >= 0px)').matches);
+        isDarkMode = Boolean(g.matchMedia('(prefers-color-scheme: dark)').matches);
       }
     } catch (_) {}
 
@@ -827,6 +836,8 @@
         supportsPopover: false,
         supportsColorMix: false,
         supportsOklch: false,
+        supportsLightDark: false,
+        isDarkMode: isDarkMode,
         supportsCssNesting: false,
         supportsCascadeLayers: true,
         supportsDvh: true
@@ -837,6 +848,7 @@
     var supportsPopover = false;
     var supportsColorMix = false;
     var supportsOklch = false;
+    var supportsLightDark = false;
     var supportsCssNesting = false;
     var supportsDvh = false;
     var supportsCascadeLayers = false;
@@ -854,6 +866,9 @@
     } catch (_) {}
     try {
       supportsOklch = cssSupports('color', 'oklch(0.5 0.1 180)');
+    } catch (_) {}
+    try {
+      supportsLightDark = cssSupports('color', 'light-dark(#000, #fff)');
     } catch (_) {}
     try {
       // Relaxed bare-tag CSS Nesting arrived in Safari 17.2 (after `:popover-open` in 17.0)
@@ -874,6 +889,8 @@
       supportsPopover: supportsPopover,
       supportsColorMix: supportsColorMix,
       supportsOklch: supportsOklch,
+      supportsLightDark: supportsLightDark,
+      isDarkMode: isDarkMode,
       supportsCssNesting: supportsCssNesting,
       supportsCascadeLayers: supportsCascadeLayers,
       supportsDvh: supportsDvh
@@ -1000,6 +1017,7 @@
       !caps.supportsPopover ||
       !caps.supportsColorMix ||
       !caps.supportsOklch ||
+      !caps.supportsLightDark ||
       !caps.supportsCssNesting ||
       !caps.supportsCascadeLayers ||
       !caps.supportsDvh;

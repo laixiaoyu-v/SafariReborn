@@ -246,3 +246,69 @@ test('GitHub 2FA "More options" & Turbo regression: replays missed DOMContentLoa
   assert.equal(fakeGlobal.__DYNAMIC_TURBO_SCRIPT_LOADED__, true);
 });
 
+test('Classic script lookbehind SyntaxError rescue (hoody.com pattern): transpiles classic script globally and clears stale Syntax/RegExp error', async () => {
+  const errListeners = [];
+  const fakeDoc = {
+    readyState: 'complete',
+    documentElement: { nodeType: 1, tagName: 'HTML' },
+    querySelector() { return null; },
+    querySelectorAll() { return []; },
+    addEventListener() {},
+    dispatchEvent() {}
+  };
+
+  const fakeCtx = vm.createContext({
+    URL,
+    Error,
+    Function,
+    setTimeout,
+    clearTimeout,
+    eval: (code) => vm.runInContext(code, fakeCtx),
+    CustomEvent: class CustomEvent {
+      constructor(type, init) { this.type = type; this.detail = init && init.detail; }
+    },
+    location: { href: 'https://hoody.com/', origin: 'https://hoody.com' },
+    fetch: async () => ({
+      ok: true,
+      text: async () => 'var hoodySplitTokens = "a.b/c".split(/(?<=\\()|(?<=\\.)(?=[a-z])|(?=\\/)/i);'
+    }),
+    addEventListener(type, fn) {
+      if (type === 'error') errListeners.push(fn);
+    },
+    document: fakeDoc
+  });
+  fakeCtx.window = fakeCtx;
+  fakeCtx.globalThis = fakeCtx;
+  vm.runInContext(rescueSource, fakeCtx);
+
+  const report = {
+    applied: [],
+    errors: [
+      {
+        type: 'Syntax/RegExp',
+        message: 'SyntaxError: Invalid regular expression: invalid group specifier name',
+        source: 'https://hoody.com/assets/js/home-2.ad01e9181e63.js',
+        line: 1
+      }
+    ]
+  };
+
+  fakeCtx.__SafariRebornEsmRescue__.bootEsmRescueIfNeeded(fakeCtx, report, {});
+
+  // Trigger native `<script>` parse-time SyntaxError event
+  for (const fn of errListeners) {
+    fn({
+      message: 'SyntaxError: Invalid regular expression: invalid group specifier name',
+      filename: 'https://hoody.com/assets/js/home-2.ad01e9181e63.js',
+      lineno: 1
+    });
+  }
+
+  await new Promise((r) => setTimeout(r, 30));
+
+  assert.ok(report.applied.includes('ClassicScriptSyntaxRescue'));
+  assert.equal(report.errors.length, 0, 'Rescued Syntax/RegExp error is cleared from report.errors');
+  assert.deepEqual(Array.from(vm.runInContext('hoodySplitTokens', fakeCtx)), ['a', '.', 'b', '/', 'c']);
+});
+
+

@@ -338,13 +338,26 @@
     return out;
   }
 
-  function downgradeModernColors(cssText, supportsColorMix, supportsOklch) {
-    var hasMix = !supportsColorMix && cssText.indexOf('color-mix(') !== -1;
-    var hasOklch = cssText.indexOf('oklch(') !== -1 || cssText.indexOf('oklab(') !== -1;
-    if (!hasMix && !(hasOklch && !supportsOklch)) return cssText;
+  function downgradeLightDark(cssText, isDarkMode) {
+    if (typeof cssText !== 'string' || cssText.indexOf('light-dark(') === -1) return cssText;
+    return replaceBalancedCall(cssText, 'light-dark', function (innerArgs, fullCall) {
+      var parts = splitTopLevelCommas(innerArgs);
+      if (parts.length !== 2) return fullCall;
+      return isDarkMode ? parts[1] : parts[0];
+    });
+  }
 
-    var varMap = hasMix ? collectCustomColorVariables(cssText) : null;
+  function downgradeModernColors(cssText, supportsColorMix, supportsOklch, supportsLightDark, isDarkMode) {
     var out = cssText;
+    if (!supportsLightDark && out.indexOf('light-dark(') !== -1) {
+      out = downgradeLightDark(out, Boolean(isDarkMode));
+    }
+
+    var hasMix = !supportsColorMix && out.indexOf('color-mix(') !== -1;
+    var hasOklch = out.indexOf('oklch(') !== -1 || out.indexOf('oklab(') !== -1;
+    if (!hasMix && !(hasOklch && !supportsOklch)) return out;
+
+    var varMap = hasMix ? collectCustomColorVariables(out) : null;
 
     if (hasMix) {
       // Resolve nested color-mix calls inside-out (up to 2 passes)
