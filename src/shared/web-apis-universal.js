@@ -1,17 +1,17 @@
 /**
- * SafariReborn - Universal Modern Web & DOM API Polyfill Engine (Safari 16.0 – 18.4 -> iOS 15.7)
+ * SafariReborn - Universal Modern Web & DOM API Polyfill Engine (`src/shared/web-apis-universal.js`)
+ * Target: Safari 15.0 – 15.8 (iOS 15 WebKit)
  *
- * Complements `core-js-bundle` (which covers all 400+ ECMAScript / JS built-ins) by filling in
- * browser-specific WHATWG / W3C DOM & Web Platform APIs missing in iOS 15 WebKit:
- * - Constructable Stylesheets (`new CSSStyleSheet()`, `replaceSync`, `replace`, `adoptedStyleSheets`)
- * - `ReadableStream.prototype[Symbol.asyncIterator]` & `ReadableStream.from` (AI streaming apps!)
+ * Non-invasively fills browser-specific WHATWG / W3C DOM & Web Platform APIs missing in iOS 15 WebKit:
+ * - WebIDL-safe Constructable Stylesheets (`new CSSStyleSheet()`, `replaceSync`, `replace`, `insertRule`, `adoptedStyleSheets`)
+ *   with automatic `_WKUserStyleSheet` native forwarding on strict `CSP: style-src 'self'` sites
+ * - `ReadableStream.prototype[Symbol.asyncIterator]` & `ReadableStream.from` (AI streaming apps)
+ * - Truthful iOS 15 WebAuthn / Passkey capability reporting (`isUserVerifyingPlatformAuthenticatorAvailable` -> `false`)
  * - Declarative & Imperative HTML Popover API (`[popovertarget]`, `showPopover`, `hidePopover`, `togglePopover`)
- * - `Element.prototype.checkVisibility`, `Element.prototype.attachInternals` (`ElementInternals`)
- * - `HTMLFormElement.prototype.requestSubmit`
- * - `screen.orientation` (`ScreenOrientation` API — video players & mobile web apps)
- * - `window.scheduler` (`scheduler.postTask`, `scheduler.yield`)
- * - `navigator.locks` (Web Locks API)
- * - `AbortSignal.timeout` / `AbortSignal.any`, `requestIdleCallback`, `BroadcastChannel`
+ * - `Element.prototype.checkVisibility`, `HTMLElement.prototype.attachInternals` (`ElementInternals`)
+ * - `HTMLFormElement.prototype.requestSubmit`, `document.startViewTransition`, `parseHTMLUnsafe` / `setHTMLUnsafe`
+ * - `URLSearchParams.prototype.size`, `Response.json`, `Blob/Response.prototype.bytes`, `AbortSignal.prototype.throwIfAborted`
+ * - `screen.orientation`, `window.scheduler` (`postTask`, `yield`), `navigator.locks`
  * - Optional per-site `ServiceWorker` bypass for broken offline PWAs
  */
 (function (root, factory) {

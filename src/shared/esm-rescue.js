@@ -1,12 +1,15 @@
 /**
- * SafariReborn - ES Module & Safari 16.4+ Syntax Rescue Loader (`esm-rescue.js`)
+ * SafariReborn - ES Module & Safari 16.4+ Syntax Rescue Coordinator (`src/shared/esm-rescue.js`)
  *
- * Why modern sites (e.g. GitHub, modern React/Rspack/Vite apps) have dead buttons on iOS 15.7:
- * 1. `<script type="importmap">` is ignored completely before Safari 16.4 -> bare imports (`import "react"`) fail immediately!
- * 2. `class X { static { ... } }` (ES2022 class static initialization blocks) throws a parse-time `SyntaxError` before Safari 16.4!
- * 3. Lookbehind regexes `(?<=...)` / `(?<!...)` throw parse-time or runtime `SyntaxError` before Safari 16.4!
- * 4. Strict CSP (`script-src` without `'unsafe-inline'`) blocks page-world polyfills, whereas Safari extension isolated
- *    content-script worlds CAN execute `new Function(...)` exempt from the page's CSP while sharing full DOM & events!
+ * Coordinates modern JS / ES Module compatibility on iOS 15 WebKit:
+ * 1. Offloads multi-megabyte JS & ESM AST compilation (`<script type="importmap">`, `class { static {} }`,
+ *    regex lookbehinds `(?<=...)` / `(?<!...)`, `/v` flag, inline modifiers `(?i:...)`, JSON import attributes)
+ *    to the embedded ARM64 Rust `SWC` compiler via `__safariRebornCompiler` on background GCD threads.
+ * 2. Registers compiled ESM factories directly in `WKContentWorld.pageWorld` via WebKit C++ `evaluateJavaScript:`,
+ *    bypassing strict `script-src 'self'` and `'unsafe-eval'` CSP while sharing 100% of page globals & Custom Elements.
+ * 3. Implements spec-compliant ES Module namespace objects (omitting CJS `__esModule` for Vite/Rolldown interop),
+ *    `import.meta.url` + `import.meta.resolve`, dynamic Turbo/SPA `<script>` observation, and late
+ *    `DOMContentLoaded` / `readystatechange` / `window.load` lifecycle event replay.
  */
 (function (root, factory) {
   if (typeof module === 'object' && module.exports) {
